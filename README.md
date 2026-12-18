@@ -21,6 +21,8 @@ Simple desktop viewer for watching multiple RTSP cameras in a grid. The project 
 - frames scaled (bicubic) to their exact on-screen size in physical pixels during decoding and drawn 1:1, with borders and text aligned to the pixel grid at any display scaling, for a sharp picture and interface;
 - GPU video decoding (D3D11VA), falling back to the CPU automatically when the GPU does not support the video;
 - Windows 11 look: light/dark theme following the system, Windows accent color, Segoe fonts and Mica backdrop;
+- one app per Windows session: opening it again brings the running window to the front;
+- runs in the background with an icon in the notification area, and a **miniplayer** of a chosen camera on right-click (see [Background and miniplayer](#background-and-miniplayer));
 - grid order saved automatically;
 - support for cameras with authentication, without exposing credentials in the logs.
 
@@ -74,7 +76,7 @@ The bundled FFmpeg build is licensed under the GPL v3; its license is installed 
 Cameras are managed from the sidebar (the button at its top collapses it to icons; hover an icon for its name):
 
 - **Add camera**: address, port, main stream and substream paths, and the login (the default one, one for this camera only, or none). The "Test connection" button checks it before saving.
-- **Scan network**: probes the RTSP port (554 by default) on every address of the local network, limited to 254 addresses per interface, and opens the video paths (`/stream1` and `/stream2` by default) with the default login. Cameras that respond are listed with their IP and resolution, and you choose which ones to add.
+- **Scan network**: probes the RTSP port (554 by default) on every address of the local network, limited to 254 addresses per interface, and opens the video paths (`/stream1` and `/stream2` by default) **without a login**. Cameras that respond are listed with their IP and resolution, and you choose which ones to add. Devices that ask for a login are listed as such, and get the default login only when you click **Test login** (or test them all): in RTSP the device decides how the password is sent, and a device that is not a camera of yours could ask for it in plain text, so test only devices you recognize.
 - **Import**: merges the cameras from a JSON file (format below) into the list.
 - **Refresh**: reconnects every camera, without waiting for the reconnection backoff.
 - **Default login**: username and password used by the cameras (and by the network scan). They are kept in the Windows Credential Manager as a generic credential of the "Simple RTSP Viewer" service.
@@ -106,6 +108,19 @@ On import, the login embedded in the URLs goes to the Credential Manager: the fi
 
 On the first run, if there is a `cameras.json` in the current folder (the format of the previous version), it is imported automatically, keeping the order from `layout.json`. After that, these two files are no longer used; since the old `cameras.json` has the password in plain text, you should delete it. It is ignored by Git to avoid accidentally committing real addresses and credentials.
 
+## Background and miniplayer
+
+Only one copy of the app runs per Windows session. Opening it again (from the Start menu, a shortcut or the executable) does not start a second one: it shows the window of the one already running.
+
+Closing the window does not close the app: it keeps running in the background, with its icon in the notification area (next to the clock; it may be in the overflow menu behind the arrow). The first time, a notification says so. In the background no camera is open, so the app uses no network or CPU for video.
+
+- **Click** the icon to open the app again, as it was.
+- **Right-click** the icon to open the **miniplayer**: a small window, always on top, in the bottom-right corner of the screen, with one camera (its substream, without sound). Right-click again to close it. Drag it by its title or its video to move it; its buttons open the full app or close it, and double-clicking the video opens the full app.
+- The miniplayer shows the camera chosen with **Show in miniplayer** in the context menu of a camera (in the sidebar or in the grid), or by right-clicking the miniplayer's video. Without a choice it shows the first camera of the grid. The choice is saved.
+- To close the app for real, use **Quit** in the sidebar.
+
+The installers close the running app before updating it, also when it is in the background.
+
 ## Sound
 
 The grid never plays sound: the audio packets of every stream are read together with the video but dropped without being decoded, so the cameras in the grid cost nothing for audio. When you enlarge a camera, the app starts decoding the audio of the stream it already has open (the substream or the main one, there is no reconnection), converts it to stereo at the sample rate of the default output device and plays it. Going back to the grid, or enlarging another camera, moves or stops the sound; the output device is paused while no camera is enlarged.
@@ -115,7 +130,13 @@ The sidebar shows, in the card of the enlarged camera (only if the stream has au
 - a **mute button**, which also stops decoding the audio while muted;
 - a **volume slider**. Half way (marked with a tick) plays the camera audio at its original level and full volume boosts it by 12 dB, because camera microphones are usually quiet. The mute and volume choices are kept while the app is open, across cameras.
 
-Any audio codec the linked FFmpeg can decode is accepted. G.711 A-law (8 kHz, mono, what TP-Link Tapo cameras send) is the one tested, with real camera data; others, such as AAC, go through the same path but were not tested. If the sound output cannot be opened (no output device, for example), the app shows an error once and the cameras stay silent.
+The accepted audio codecs are the ones cameras use: G.711 (A-law and µ-law), G.726, AAC and Opus. G.711 A-law (8 kHz, mono, what TP-Link Tapo cameras send) is the one tested, with real camera data; the others go through the same path but were not tested. A track in any other codec is treated as no sound.
+
+## Security
+
+Everything a camera sends goes through FFmpeg, so the app opens it with allow lists: only RTSP over TCP (no files or other protocols), only the RTSP demuxer, and only the video codecs of cameras (H.264, HEVC and MJPEG) and the audio codecs above. A stream in any other codec is refused before a decoder is opened for it. Keep the bundled FFmpeg on the latest 7.1.x release.
+
+The setup loads the DLLs it uses only from `System32`, never from the folder it runs in (usually Downloads), where a planted DLL with a system name would otherwise run inside it. If the sound output cannot be opened (no output device, for example), the app shows an error once and the cameras stay silent.
 
 ## Running
 

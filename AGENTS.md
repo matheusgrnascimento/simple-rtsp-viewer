@@ -16,8 +16,9 @@ Simple RTSP Viewer is a Windows desktop app that shows multiple RTSP cameras in 
 
 - `src/main.rs`: app entry point and wiring.
 - `src/ui.rs`, `src/dialogs.rs`, `src/theme.rs`, `src/grid.rs`, `src/layout.rs`: interface.
-- `src/streaming/`: stream manager, state and frame scaling.
+- `src/streaming/`: stream manager, state and frame scaling. `streaming/input.rs` opens every RTSP source (streams, scan, connection test) with FFmpeg allow lists for protocols, formats and codecs: open sources only through it.
 - `src/discovery.rs`: LAN camera discovery.
+- `src/window_mode.rs`, `src/miniplayer.rs`, `src/shell.rs`: window modes (full app, miniplayer, background), the miniplayer's title strip, and the Windows integration (single instance, notification area icon, hiding and placing the window). eframe runs no frame while its window is hidden, so the shell thread shows it again (cloaked) before the app can act on a request.
 - `src/credentials.rs`, `src/store.rs`, `src/import.rs`, `src/model.rs`, `src/rtsp_url.rs`: data, persistence and URLs.
 - `setup.ps1`: Windows environment setup and release build.
 - `installer/`: the WiX MSI (`Package.wxs`), the script that builds it (`build-installer.ps1`) and `installer/setup`, the Windows 11 style installer for the current user. `installer/setup` is a crate of its own (not a workspace member): run `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` there too when you change it.
@@ -68,3 +69,4 @@ Make atomic commits: each commit contains one logical change, builds, and passes
 - Credentials live only in the Windows Credential Manager.
 - Treat camera addresses, usernames and passwords as sensitive in logs, errors and test fixtures.
 - Network discovery must stay limited to the local subnets of the machine's own interfaces.
+- The network scan never sends a login on its own: credentials go only to devices the user chose to test.
