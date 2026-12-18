@@ -54,6 +54,7 @@ fn app_with_cameras(count: usize, name_length: usize) -> SimpleRtspViewerApp {
         data: StoreData {
             cameras: Vec::new(),
             scan: ScanSettings::default(),
+            ..StoreData::default()
         },
         shared: Some(crate::credentials::Credentials {
             username: "user".to_owned(),
@@ -604,6 +605,63 @@ fn the_checker_catches_a_toast_over_the_sidebar() {
 #[should_panic(expected = "expected 3")]
 fn the_checker_catches_missing_tiles_and_rows() {
     check_valid(&valid_frame(), 3);
+}
+
+/// The miniplayer, at its own size and larger, at every scale and theme:
+/// the name and the buttons never overlap, and everything stays in the window.
+#[test]
+fn miniplayer_layout_has_no_overlaps() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _guard = runtime.enter();
+    let [mini_width, mini_height] = crate::window_mode::mini_window_size();
+    for count in [0, 1, 13] {
+        for name_length in [1, 20] {
+            for dark in [false, true] {
+                for &ppp in &SCALES {
+                    for window in [vec2(mini_width, mini_height), vec2(640.0, 400.0)] {
+                        let mut app = app_with_cameras(count, name_length);
+                        app.window.mode = Mode::Mini;
+                        let ctx = themed_context(&mut app, dark);
+                        let rects = draw(&mut app, &ctx, window, ppp);
+                        let context = format!(
+                            "miniplayer {count} cameras, name x{name_length}, dark {dark}, \
+                             {ppp}x, {window:?}"
+                        );
+                        let screen = Rect::from_min_size(pos2(0.0, 0.0), window);
+                        let get = |name: &str| {
+                            *named(&rects, name)
+                                .unwrap_or_else(|| panic!("{context}: {name} was not drawn"))
+                        };
+                        let header = get("mini:header");
+                        let open = get("mini:open");
+                        let close = get("mini:close");
+                        let name = get("mini:name");
+                        for (label, rect) in [("open", open), ("close", close), ("name", name)] {
+                            assert!(within(rect, header), "{context}: {label} leaves the strip");
+                        }
+                        assert!(overlap(open, close) == 0.0, "{context}: buttons overlap");
+                        assert!(overlap(name, open) == 0.0, "{context}: name under a button");
+                        assert!(within(header, screen), "{context}: strip leaves the window");
+                        match named(&rects, "mini:video") {
+                            Some(video) => {
+                                assert!(count > 0, "{context}: video without cameras");
+                                assert!(within(*video, screen), "{context}: video leaves");
+                                assert!(
+                                    overlap(*video, header) == 0.0,
+                                    "{context}: video under strip"
+                                );
+                            }
+                            None => assert_eq!(count, 0, "{context}: video not drawn"),
+                        }
+                        // Nothing of the full app is drawn.
+                        assert!(named(&rects, "container:sidebar").is_none(), "{context}");
+                    }
+                }
+            }
+        }
+    }
+    drop(_guard);
+    runtime.shutdown_timeout(Duration::from_secs(1));
 }
 
 /// Manual benchmark: the cost of one frame of the interface (building it and

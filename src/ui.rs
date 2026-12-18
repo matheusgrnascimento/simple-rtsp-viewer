@@ -13,7 +13,8 @@
 //! credential vault, written right when the user saves a login, and the
 //! "Import" file picker.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
@@ -23,14 +24,17 @@ use crate::credentials;
 use crate::dialogs::{CameraForm, Dialog, DialogAction, DialogEnv, LoginForm, ScanDialog};
 use crate::grid;
 use crate::import;
+use crate::miniplayer::{self, HeaderAction};
 use crate::model::{Camera, CameraFrame, ConnectionStatus, DisplaySize};
 use crate::pixel::{self, border_rect, hairline_stroke, snap_pos, snap_rect};
 use crate::probe::Probe;
+use crate::shell::{self, Placement, Shell, Window};
 use crate::sidebar::{self, AudioControls, CameraEntry, SidebarAction, SidebarInput, Viewing};
 use crate::store::{self, CameraLibrary};
 use crate::streaming::{StreamChannels, StreamManagerHandle};
 use crate::theme;
 use crate::widgets;
+use crate::window_mode::{self, Mode, Request, Step};
 use crate::zoom::{self, Zoom};
 
 /// How long a toast (the short confirmation popup) stays on screen, counting
@@ -74,6 +78,15 @@ const ENLARGED_HINT_FADE: Duration = Duration::from_millis(500);
 /// spending CPU on frames that would not be shown (Requirement 7.2, see
 /// design.md).
 const FRAME_CHANNEL_CAPACITY: usize = 1;
+
+/// Smallest size of the full app window, in points: the smallest the layout
+/// tests cover (the sidebar alone takes 296 points, and the video needs room
+/// next to it).
+pub const FULL_MIN_SIZE: [f32; 2] = [720.0, 480.0];
+/// Smallest size of the miniplayer window, in points.
+const MINI_MIN_SIZE: [f32; 2] = [200.0, 150.0];
+/// Space around the miniplayer's video, in points.
+const MINI_GAP: f32 = 4.0;
 
 /// Size, in whole physical pixels, at which a tile of `size_points` (egui
 /// points) appears on screen, floored to even numbers.
@@ -153,6 +166,8 @@ enum BlockAction {
     Edit,
     /// Asked to remove the camera from the context menu.
     Remove,
+    /// Asked to show the camera in the miniplayer, from the context menu.
+    ShowInMiniplayer,
 }
 
 /// How a tile is drawn in this frame.
@@ -184,6 +199,7 @@ enum Command {
     Import,
     SharedLogin,
     Refresh,
+    Quit,
 }
 
 /// Error message in the notice bar, below the command bar. It stays until the
@@ -386,6 +402,48 @@ pub struct SimpleRtspViewerApp {
     audio: AudioState,
     /// Windows 11 look in use.
     look: Look,
+    /// The window: what it shows and the changes between modes.
+    window: WindowState,
+}
+
+/// What the window shows and how it gets there (see `window_mode`).
+struct WindowState {
+    /// The full app, the miniplayer or nothing (in the background).
+    mode: Mode,
+    /// Size and style the window has now, `Full` or `Mini`; hiding the window
+    /// keeps them.
+    layout: Mode,
+    /// A change of mode in progress: the step to run in the next frame.
+    transition: Option<Step>,
+    /// Requests waiting for the current change of mode to finish.
+    pending: VecDeque<Request>,
+    /// Size and position of the full app window, saved when it becomes the
+    /// miniplayer, to put it back afterwards.
+    full_placement: Option<Placement>,
+    /// The notification area icon. `None` in tests, and if the window handle
+    /// could not be read: then the close button closes the app.
+    shell: Option<Arc<Shell>>,
+    /// The user chose Quit: the close is not turned into hiding.
+    quitting: bool,
+}
+
+impl WindowState {
+    fn new() -> Self {
+        Self {
+            mode: Mode::Full,
+            layout: Mode::Full,
+            transition: None,
+            pending: VecDeque::new(),
+            full_placement: None,
+            shell: None,
+            quitting: false,
+        }
+    }
+
+    /// The app window, when there is one to control.
+    fn handle(&self) -> Option<Window> {
+        self.shell.as_ref()?.window()
+    }
 }
 
 /// Look state: palette of the current theme, Mica backdrop and Windows fonts.
@@ -450,6 +508,7 @@ impl SimpleRtspViewerApp {
             toast: None,
             audio: AudioState::new(),
             look: Look::new(true),
+            window: WindowState::new(),
         };
         app.rebuild_cameras();
         app
@@ -525,21 +584,65 @@ impl SimpleRtspViewerApp {
     /// the main one for the enlarged camera in high resolution (or for a camera
     /// without a substream), the substream for the others. Only switches what
     /// changed.
+    ///
+    /// Outside the full app fewer streams are open: in the miniplayer only the
+    /// priority camera's substream, in the background none. A closed camera
+    /// keeps its last frame and status, shown again while it reconnects.
     fn sync_streams(&mut self) {
-        let changes: Vec<(String, String)> = self
+        let changes: Vec<(String, Option<String>)> = self
             .cameras
             .iter()
             .filter_map(|camera| {
-                let key = &camera.id;
-                let main = self.high_resolution && self.enlarged.as_ref() == Some(key);
-                let wanted = camera.stream_url(main);
-                let current = self.streams.get(key).map(|stream| stream.url.as_str());
-                (current != Some(wanted)).then(|| (key.clone(), wanted.to_string()))
+                let wanted = self.wanted_stream(camera);
+                let current = self
+                    .streams
+                    .get(&camera.id)
+                    .map(|stream| stream.url.as_str());
+                (current != wanted).then(|| (camera.id.clone(), wanted.map(str::to_owned)))
             })
             .collect();
 
         for (key, url) in changes {
-            self.start_stream(&key, url);
+            match url {
+                Some(url) => self.start_stream(&key, url),
+                None => {
+                    if let Some(stream) = self.streams.remove(&key) {
+                        self.stream_manager_handle.remove_stream(stream.url);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The URL `camera` should have open in the current mode, if any.
+    fn wanted_stream<'a>(&self, camera: &'a Camera) -> Option<&'a str> {
+        match self.window.mode {
+            Mode::Full => {
+                let main = self.high_resolution && self.enlarged.as_ref() == Some(&camera.id);
+                Some(camera.stream_url(main))
+            }
+            Mode::Mini => self
+                .miniplayer_camera()
+                .is_some_and(|priority| priority.id == camera.id)
+                .then(|| camera.stream_url(false)),
+            Mode::Hidden => None,
+        }
+    }
+
+    /// The camera the miniplayer shows.
+    fn miniplayer_camera(&self) -> Option<&Camera> {
+        window_mode::priority_camera(
+            &self.cameras,
+            self.library.data.miniplayer_camera.as_deref(),
+        )
+    }
+
+    /// Makes camera `id` the one the miniplayer shows, and saves the choice.
+    fn set_miniplayer_camera(&mut self, id: String) {
+        if self.library.data.miniplayer_camera.as_deref() != Some(id.as_str()) {
+            self.library.data.miniplayer_camera = Some(id);
+            self.persist_library();
+            self.sync_streams();
         }
     }
 
@@ -616,10 +719,16 @@ impl SimpleRtspViewerApp {
     /// Where camera `key` plays its sound: the output's sink for the enlarged
     /// camera while it is not muted, nowhere for all the others.
     fn current_audio_sink(&self, key: &str) -> Option<AudioSink> {
-        if self.audio.muted || self.enlarged.as_deref() != Some(key) {
+        if !self.audio_wanted() || self.enlarged.as_deref() != Some(key) {
             return None;
         }
         self.audio.output.as_ref().map(AudioOutput::sink)
+    }
+
+    /// Sound plays only in the full app (never in the miniplayer or in the
+    /// background) and when not muted.
+    fn audio_wanted(&self) -> bool {
+        self.window.mode == Mode::Full && !self.audio.muted
     }
 
     /// Opens the audio output if it is not open yet. A failure (no output
@@ -652,7 +761,7 @@ impl SimpleRtspViewerApp {
     /// enlarged and not muted. Every other stream gets none, so its audio
     /// packets are dropped without decoding.
     fn sync_audio(&mut self) {
-        let playing = self.enlarged.is_some() && !self.audio.muted;
+        let playing = self.enlarged.is_some() && self.audio_wanted();
         if playing {
             self.ensure_audio_output();
         }
@@ -850,6 +959,7 @@ impl SimpleRtspViewerApp {
                 enabled: self.dialog.is_none(),
                 cameras: &entries,
                 enlarged: self.enlarged.as_deref(),
+                miniplayer: self.miniplayer_camera().map(|camera| camera.id.as_str()),
                 viewing: self.viewing(),
             };
             sidebar::show(ctx, &input, &self.probe)
@@ -900,6 +1010,8 @@ impl SimpleRtspViewerApp {
             SidebarAction::Import => self.run_command(Command::Import),
             SidebarAction::Refresh => self.run_command(Command::Refresh),
             SidebarAction::SharedLogin => self.run_command(Command::SharedLogin),
+            SidebarAction::Quit => self.run_command(Command::Quit),
+            SidebarAction::ShowInMiniplayer(id) => self.set_miniplayer_camera(id),
             SidebarAction::ToggleCollapsed => self.sidebar_collapsed = !self.sidebar_collapsed,
             SidebarAction::Select(id) => {
                 // Selecting the camera that is already enlarged goes back to
@@ -990,6 +1102,7 @@ impl SimpleRtspViewerApp {
             BlockAction::Drop { from, to } => self.apply_reorder(from, to),
             BlockAction::Enlarge => self.set_enlarged(Some(id)),
             BlockAction::Edit => self.open_edit_dialog(&id),
+            BlockAction::ShowInMiniplayer => self.set_miniplayer_camera(id),
             BlockAction::Remove => {
                 let label = self.camera_label(&id);
                 self.dialog = Some(Dialog::ConfirmRemove { id, label });
@@ -1056,6 +1169,10 @@ impl SimpleRtspViewerApp {
             }
             if ui.button("Edit…").clicked() {
                 menu_action = Some(BlockAction::Edit);
+                ui.close_menu();
+            }
+            if ui.button("Show in miniplayer").clicked() {
+                menu_action = Some(BlockAction::ShowInMiniplayer);
                 ui.close_menu();
             }
             ui.separator();
@@ -1569,6 +1686,7 @@ impl SimpleRtspViewerApp {
                 self.refresh_streams();
                 self.show_notice(NoticeKind::Success, "Reconnecting all cameras.");
             }
+            Command::Quit => self.window.pending.push_back(Request::Quit),
         }
     }
 
@@ -1961,8 +2079,288 @@ impl eframe::App for SimpleRtspViewerApp {
     /// without user interaction (Requirements 2.4, 2.7, 3.5).
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.sync_theme(ctx, frame);
+        self.handle_window(ctx);
         let received_update = self.ui(ctx);
         self.schedule_repaint(ctx, received_update);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window modes: full app, miniplayer, background
+// ---------------------------------------------------------------------------
+
+impl SimpleRtspViewerApp {
+    /// Connects the notification area icon. Without it (in tests) the window
+    /// stays in the full app mode and its close button closes the app.
+    pub fn with_shell(mut self, shell: Arc<Shell>) -> Self {
+        self.window.shell = Some(shell);
+        self
+    }
+
+    /// Runs once per frame, before drawing: turns the close button into
+    /// hiding, collects the requests from the notification area icon and
+    /// advances the change of mode in progress, one step per frame.
+    fn handle_window(&mut self, ctx: &egui::Context) {
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested && !self.window.quitting && self.window.handle().is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.window.pending.push_back(Request::Hide);
+            self.tell_about_background();
+        }
+        if let Some(shell) = &self.window.shell {
+            self.window.pending.extend(shell.take_requests());
+        }
+
+        if let Some(step) = self.window.transition {
+            self.run_step(step);
+        } else if let Some(request) = self.window.pending.pop_front() {
+            self.apply_request(ctx, request);
+        }
+        if self.window.transition.is_some() || !self.window.pending.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Starts what `request` asks for. Going to the full app or to the
+    /// miniplayer takes the steps of `Step`, one per frame; hiding and quitting
+    /// happen at once.
+    fn apply_request(&mut self, ctx: &egui::Context, request: Request) {
+        let window = self.window.handle();
+        let Some(target) = window_mode::next_mode(self.window.mode, request) else {
+            self.window.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        };
+
+        if target == Mode::Hidden {
+            // The streams close before the window hides: eframe runs no frame
+            // while it is hidden.
+            self.set_mode(Mode::Hidden);
+            if let Some(window) = window {
+                window.hide();
+                window.set_cloaked(false);
+            }
+            return;
+        }
+
+        if target == self.window.mode && target == self.window.layout {
+            // Already showing (the icon may have shown it cloaked): just bring
+            // it forward.
+            if let Some(window) = window {
+                window.set_cloaked(false);
+                window.focus();
+            }
+            return;
+        }
+
+        let Some(window) = window else {
+            // No window to restyle (tests): only the mode changes.
+            self.set_mode(target);
+            self.window.layout = target;
+            return;
+        };
+        // Step::Style, right away.
+        window.set_cloaked(true);
+        if self.window.layout == Mode::Full && target == Mode::Mini {
+            self.window.full_placement = window.placement();
+        }
+        if target != self.window.layout {
+            let mini = target == Mode::Mini;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!mini));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if mini {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
+            let [width, height] = if mini { MINI_MIN_SIZE } else { FULL_MIN_SIZE };
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                width, height,
+            )));
+        }
+        self.set_mode(target);
+        self.window.transition = Step::Style.next();
+    }
+
+    /// Runs one step of the change of mode in progress (see `Step`).
+    fn run_step(&mut self, step: Step) {
+        let Some(window) = self.window.handle() else {
+            self.window.transition = None;
+            return;
+        };
+        match step {
+            Step::Style => {}
+            Step::Place => {
+                match self.window.mode {
+                    Mode::Mini => {
+                        if let Some((area, scale)) = shell::work_area_under_pointer() {
+                            window.set_rect(window_mode::mini_window_rect(area, scale));
+                        }
+                    }
+                    Mode::Full => {
+                        if self.window.layout != Mode::Full {
+                            if let Some(placement) = &self.window.full_placement {
+                                window.set_placement(placement);
+                            }
+                        }
+                    }
+                    Mode::Hidden => {}
+                }
+                self.window.layout = self.window.mode;
+            }
+            Step::Reveal => {
+                window.set_cloaked(false);
+                window.focus();
+            }
+        }
+        self.window.transition = step.next();
+    }
+
+    /// Switches the mode, opening and closing streams and sound to match.
+    fn set_mode(&mut self, mode: Mode) {
+        if self.window.mode != mode {
+            self.window.mode = mode;
+            self.sync_streams();
+            self.sync_audio();
+        }
+    }
+
+    /// The first time the window is closed, tells the user that the app keeps
+    /// running in the notification area and how to get it back.
+    fn tell_about_background(&mut self) {
+        if self.library.data.background_notice_shown {
+            return;
+        }
+        if let Some(shell) = &self.window.shell {
+            shell.notify(
+                "Simple RTSP Viewer is still running",
+                "Click its icon to open it again, or right-click it for the miniplayer. \
+                 To close the app, use Quit in the sidebar.",
+            );
+        }
+        self.library.data.background_notice_shown = true;
+        self.persist_library();
+    }
+
+    /// The miniplayer: a title strip and the priority camera's video, filling
+    /// the window.
+    fn draw_miniplayer(&mut self, ctx: &egui::Context) {
+        let panel = egui::Frame::none().fill(self.panel_fill());
+        let mut header_actions = Vec::new();
+        let mut chosen = None;
+        egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
+            let ppp = ui.ctx().pixels_per_point();
+            let area = ui.max_rect();
+            probe!(self.probe, "container:mini", area);
+            let header = egui::Rect::from_min_size(
+                area.min,
+                egui::vec2(area.width(), window_mode::MINI_HEADER_HEIGHT),
+            );
+            let video = snap_rect(
+                egui::Rect::from_min_max(
+                    egui::pos2(area.left() + MINI_GAP, header.bottom()),
+                    egui::pos2(area.right() - MINI_GAP, area.bottom() - MINI_GAP),
+                ),
+                ppp,
+            );
+
+            let priority = self
+                .miniplayer_camera()
+                .and_then(|camera| self.cameras.iter().position(|c| c.id == camera.id));
+            let label = priority.map(|index| {
+                let camera = &self.cameras[index];
+                let name = camera
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| self.camera_label(&camera.id));
+                let status = self
+                    .statuses
+                    .get(&camera.id)
+                    .copied()
+                    .unwrap_or(ConnectionStatus::Disconnected);
+                (name, status)
+            });
+            let skin = widgets::Skin {
+                palette: &self.look.palette,
+                icons: self.look.icons,
+            };
+            header_actions = miniplayer::header(
+                ui,
+                &skin,
+                header,
+                label
+                    .as_ref()
+                    .map(|(name, status)| (name.as_str(), *status)),
+                &self.probe,
+            );
+
+            let Some(index) = priority else {
+                return;
+            };
+            if video.width() <= 0.0 || video.height() <= 0.0 {
+                return;
+            }
+            let response = ui.interact(
+                video,
+                ui.id().with("mini_video"),
+                egui::Sense::click_and_drag(),
+            );
+            if response.drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if response.double_clicked() {
+                header_actions.push(HeaderAction::OpenApp);
+            }
+            // The name is already in the strip: the tile shows only the status.
+            let camera = &self.cameras[index];
+            let status = self
+                .statuses
+                .get(&camera.id)
+                .copied()
+                .unwrap_or(ConnectionStatus::Disconnected);
+            self.paint_tile(
+                ui,
+                video,
+                self.textures.get(&camera.id),
+                status,
+                None,
+                TileState {
+                    hovered: false,
+                    drop_target: false,
+                    dimmed: false,
+                    view: zoom::full_view(),
+                },
+            );
+            self.report_display_size(&camera.id, video.size(), ppp);
+            probe!(self.probe, "mini:video", video);
+
+            // Right-click: choose another camera for the miniplayer.
+            let current = self.cameras[index].id.clone();
+            response.context_menu(|ui| {
+                ui.set_min_width(180.0);
+                ui.label("Show in the miniplayer");
+                ui.separator();
+                for camera in &self.cameras {
+                    let name = camera
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| self.camera_label(&camera.id));
+                    if ui.radio(camera.id == current, name).clicked() {
+                        chosen = Some(camera.id.clone());
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+
+        if let Some(id) = chosen {
+            self.set_miniplayer_camera(id);
+        }
+        for action in header_actions {
+            self.window.pending.push_back(match action {
+                HeaderAction::OpenApp => Request::ShowFull,
+                HeaderAction::Hide => Request::Hide,
+            });
+        }
     }
 }
 
@@ -1978,6 +2376,10 @@ impl SimpleRtspViewerApp {
     /// everything.
     fn ui(&mut self, ctx: &egui::Context) -> bool {
         let received_update = self.drain_camera_events(ctx);
+        if self.window.mode == Mode::Mini {
+            self.draw_miniplayer(ctx);
+            return received_update;
+        }
         self.handle_number_shortcuts(ctx);
         self.draw_sidebar(ctx);
         self.draw_notice_bar(ctx);
@@ -2056,6 +2458,7 @@ mod tests {
             data: store::StoreData {
                 cameras,
                 scan: store::ScanSettings::default(),
+                ..store::StoreData::default()
             },
             shared: None,
             own: HashMap::new(),
@@ -2201,6 +2604,84 @@ mod tests {
             assert!(!app.statuses.contains_key("a"));
             assert_eq!(app.enlarged, None);
             assert_eq!(app.cameras.len(), 1);
+        });
+    }
+
+    #[test]
+    fn the_background_closes_every_stream_and_the_full_app_reopens_them() {
+        let cameras = vec![
+            stored("a", "/main-a", Some("/sub-a")),
+            stored("b", "/main-b", None),
+        ];
+        with_app(cameras, |app| {
+            assert_eq!(app.streams.len(), 2);
+            app.set_mode(Mode::Hidden);
+            assert!(app.streams.is_empty());
+            // Library changes while hidden open nothing either.
+            app.rebuild_cameras();
+            assert!(app.streams.is_empty());
+
+            app.set_mode(Mode::Full);
+            assert_eq!(open_url(app, "a"), "rtsp://127.0.0.1:1/sub-a");
+            assert_eq!(open_url(app, "b"), "rtsp://127.0.0.1:1/main-b");
+        });
+    }
+
+    #[test]
+    fn the_miniplayer_opens_only_the_priority_camera_substream_without_sound() {
+        let cameras = vec![
+            stored("a", "/main-a", Some("/sub-a")),
+            stored("b", "/main-b", Some("/sub-b")),
+        ];
+        with_app(cameras, |app| {
+            // Camera b enlarged, in high resolution and playing its sound.
+            app.set_enlarged(Some("b".to_owned()));
+            app.set_high_resolution(true);
+            assert!(sink_of(app, "b").is_some());
+
+            // No camera chosen: the first one.
+            app.set_mode(Mode::Mini);
+            assert_eq!(app.streams.len(), 1);
+            assert_eq!(open_url(app, "a"), "rtsp://127.0.0.1:1/sub-a");
+            assert!(!app.audio.playing);
+
+            // Choosing b switches the stream (its substream) and keeps it saved.
+            app.set_miniplayer_camera("b".to_owned());
+            assert_eq!(app.streams.len(), 1);
+            assert_eq!(open_url(app, "b"), "rtsp://127.0.0.1:1/sub-b");
+            assert!(sink_of(app, "b").is_none());
+            assert_eq!(app.library.data.miniplayer_camera.as_deref(), Some("b"));
+
+            // Back in the full app, b is still enlarged in high resolution,
+            // with its sound.
+            app.set_mode(Mode::Full);
+            assert_eq!(open_url(app, "a"), "rtsp://127.0.0.1:1/sub-a");
+            assert_eq!(open_url(app, "b"), "rtsp://127.0.0.1:1/main-b");
+            assert!(sink_of(app, "b").is_some());
+        });
+    }
+
+    #[test]
+    fn requests_switch_modes_and_quit_closes_for_real() {
+        with_app(vec![stored("a", "/main-a", None)], |app| {
+            let ctx = egui::Context::default();
+            app.apply_request(&ctx, Request::ToggleMini);
+            assert_eq!(
+                (app.window.mode, app.window.layout),
+                (Mode::Mini, Mode::Mini)
+            );
+            app.apply_request(&ctx, Request::ToggleMini);
+            assert_eq!(app.window.mode, Mode::Hidden);
+            assert!(app.streams.is_empty());
+            app.apply_request(&ctx, Request::ShowFull);
+            assert_eq!(
+                (app.window.mode, app.window.layout),
+                (Mode::Full, Mode::Full)
+            );
+            assert_eq!(app.streams.len(), 1);
+            assert!(!app.window.quitting);
+            app.apply_request(&ctx, Request::Quit);
+            assert!(app.window.quitting);
         });
     }
 

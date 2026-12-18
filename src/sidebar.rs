@@ -74,6 +74,8 @@ pub struct SidebarInput<'a> {
     pub cameras: &'a [CameraEntry<'a>],
     /// `id` of the enlarged camera.
     pub enlarged: Option<&'a str>,
+    /// `id` of the camera the miniplayer shows.
+    pub miniplayer: Option<&'a str>,
     pub viewing: Option<Viewing<'a>>,
 }
 
@@ -85,11 +87,15 @@ pub enum SidebarAction {
     Import,
     Refresh,
     SharedLogin,
+    /// Close the app (the window's close button only hides it).
+    Quit,
     ToggleCollapsed,
     /// Enlarge the camera, or go back to the grid if it already is.
     Select(String),
     Edit(String),
     Remove(String),
+    /// Make the camera the one the miniplayer shows.
+    ShowInMiniplayer(String),
     BackToGrid,
     SetHighResolution(bool),
     SetMuted(bool),
@@ -245,6 +251,7 @@ fn expanded(
                 (theme::ICON_IMPORT, "Import", SidebarAction::Import),
                 (theme::ICON_REFRESH, "Refresh", SidebarAction::Refresh),
                 (theme::ICON_KEY, "Default login", SidebarAction::SharedLogin),
+                (theme::ICON_POWER, "Quit", SidebarAction::Quit),
             ];
             for (glyph, label, action) in items {
                 let item = widgets::nav_item(ui, skin, glyph, label, false);
@@ -275,7 +282,7 @@ fn expanded(
                     selected,
                 );
                 probe!(probe, format!("sidebar:camera:{}", camera.id), row.rect);
-                camera_menu(&row, camera.id, actions);
+                camera_menu(&row, camera.id, input.miniplayer, actions);
                 if row.clicked() {
                     actions.push(SidebarAction::Select(camera.id.to_owned()));
                 }
@@ -284,11 +291,24 @@ fn expanded(
 }
 
 /// Context menu of a camera in the list.
-fn camera_menu(row: &egui::Response, id: &str, actions: &mut Vec<SidebarAction>) {
+fn camera_menu(
+    row: &egui::Response,
+    id: &str,
+    miniplayer: Option<&str>,
+    actions: &mut Vec<SidebarAction>,
+) {
     row.context_menu(|ui| {
         ui.set_min_width(160.0);
         if ui.button("Edit…").clicked() {
             actions.push(SidebarAction::Edit(id.to_owned()));
+            ui.close_menu();
+        }
+        let shown = miniplayer == Some(id);
+        let show = ui
+            .add_enabled(!shown, egui::Button::new("Show in miniplayer"))
+            .on_disabled_hover_text("The miniplayer already shows this camera");
+        if show.clicked() {
+            actions.push(SidebarAction::ShowInMiniplayer(id.to_owned()));
             ui.close_menu();
         }
         ui.separator();
@@ -463,6 +483,7 @@ fn rail(
                     "Default login",
                     SidebarAction::SharedLogin,
                 ),
+                (theme::ICON_POWER, "Q", "Quit", SidebarAction::Quit),
             ];
             for (glyph, fallback, tip, action) in buttons {
                 let button = widgets::icon_button(ui, skin, glyph, fallback, size, false, false)
@@ -485,7 +506,7 @@ fn rail(
                         widgets::status_word(camera.status)
                     ));
                 probe!(probe, format!("sidebar:camera:{}", camera.id), chip.rect);
-                camera_menu(&chip, camera.id, actions);
+                camera_menu(&chip, camera.id, input.miniplayer, actions);
                 if chip.clicked() {
                     actions.push(SidebarAction::Select(camera.id.to_owned()));
                 }

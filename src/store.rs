@@ -92,6 +92,14 @@ pub struct StoreData {
     pub cameras: Vec<StoredCamera>,
     #[serde(default)]
     pub scan: ScanSettings,
+    /// Camera the miniplayer shows, by `id`; the first one in the grid when
+    /// unset or when that camera was removed.
+    #[serde(default)]
+    pub miniplayer_camera: Option<String>,
+    /// The user was already told that closing the window keeps the app running
+    /// in the notification area.
+    #[serde(default)]
+    pub background_notice_shown: bool,
 }
 
 /// Loaded library: the stored list and the logins from the vault.
@@ -391,6 +399,7 @@ mod tests {
                     camera("c", CameraAuth::Own),
                 ],
                 scan: ScanSettings::default(),
+                ..StoreData::default()
             },
             shared: Some(login("default", "1")),
             own: HashMap::from([("c".to_owned(), login("own", "2"))]),

@@ -12,15 +12,18 @@ mod discovery;
 mod grid;
 mod import;
 mod layout;
+mod miniplayer;
 mod model;
 mod pixel;
 mod rtsp_url;
+mod shell;
 mod sidebar;
 mod store;
 mod streaming;
 mod theme;
 mod ui;
 mod widgets;
+mod window_mode;
 mod zoom;
 
 use std::collections::HashMap;
@@ -251,6 +254,15 @@ fn main() -> eframe::Result {
         )
         .init();
 
+    // One app per Windows session: launching it again shows the running one.
+    let Some(_instance) = shell::claim_single_instance() else {
+        tracing::info!("the app is already running; showing it");
+        return Ok(());
+    };
+    // The notification area icon, which keeps the app reachable while its
+    // window is hidden in the background.
+    let shell = shell::Shell::start();
+
     let library = load_library();
 
     // `StreamManagerHandle::new` and `SimpleRtspViewerApp::new` call
@@ -266,9 +278,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Simple RTSP Viewer")
         .with_inner_size([1280.0, 760.0])
-        // The smallest size the layout tests cover: the sidebar alone takes
-        // 296 points, and the video needs room next to it.
-        .with_min_inner_size([720.0, 480.0])
+        .with_min_inner_size(ui::FULL_MIN_SIZE)
         // Transparent window so the Windows 11 Mica backdrop shows through.
         .with_transparent(theme::mica_requested());
     if let Some(icon) = app_icon() {
@@ -282,12 +292,25 @@ fn main() -> eframe::Result {
     let run_result = eframe::run_native(
         "Simple RTSP Viewer",
         native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(
-                SimpleRtspViewerApp::new(library, stream_manager_handle).with_windows_look(cc),
-            ) as Box<dyn eframe::App>)
+        Box::new({
+            let shell = shell.clone();
+            move |cc| {
+                let mut app =
+                    SimpleRtspViewerApp::new(library, stream_manager_handle).with_windows_look(cc);
+                match shell::Window::from_handle(cc) {
+                    Some(window) => {
+                        shell.attach(cc.egui_ctx.clone(), window);
+                        app = app.with_shell(shell);
+                    }
+                    // Without the handle the window cannot be hidden: its
+                    // close button closes the app, as before.
+                    None => tracing::warn!("the window handle is unavailable"),
+                }
+                Ok(Box::new(app) as Box<dyn eframe::App>)
+            }
         }),
     );
+    shell.shutdown();
 
     // System shutdown: tells the Stream_Manager to stop (without reconnecting)
     // every running StreamTask and release its resources before the process

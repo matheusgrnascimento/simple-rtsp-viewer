@@ -3358,6 +3358,7 @@ dependencies = [
  "if-addrs",
  "keyring",
  "proptest",
+ "raw-window-handle 0.6.2",
  "rfd",
  "serde",
  "serde_json",
@@ -3366,6 +3367,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "window-vibrancy",
+ "windows-sys 0.59.0",
  "winreg",
  "winresource",
 ]
