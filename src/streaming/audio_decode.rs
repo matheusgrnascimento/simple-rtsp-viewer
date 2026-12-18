@@ -72,6 +72,11 @@ struct Active {
 impl AudioDecoder {
     /// `None` when FFmpeg has no decoder for the stream's codec.
     pub fn new(parameters: &Parameters) -> Option<Self> {
+        // Only the audio codecs of cameras (see `input`): any other track is
+        // left undecoded, as if the stream had no sound.
+        if !super::input::is_allowed_audio(parameters.id()) {
+            return None;
+        }
         ffmpeg_next::codec::decoder::find(parameters.id())?;
         Some(Self {
             parameters: parameters.clone(),

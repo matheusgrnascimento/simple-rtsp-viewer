@@ -30,6 +30,9 @@ use super::state::{
     backoff_delay, next_connection_state, ConnectionEvent, DEFAULT_MAX_BACKOFF_DELAY,
 };
 
+/// Network timeout of a camera connection.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Pause before retrying the read when FFmpeg answers `EAGAIN` (no packet
 /// available right now), avoiding a busy loop on the camera thread.
 const EAGAIN_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -390,23 +393,14 @@ fn decode_stream(
     // embedded in the RTSP_URL in plain text).
     let safe_url = crate::model::redact_rtsp_credentials(rtsp_url);
 
-    // Demuxer options: forces RTSP over TCP (more tolerant of packet loss) and
-    // sets a socket timeout (`stimeout`, in microseconds). Without that timeout,
-    // a network connection that hangs (half-open socket) would keep
+    // RTSP over TCP (more tolerant of packet loss) with a socket timeout.
+    // Without the timeout, a connection that hangs (half-open socket) would keep
     // `av_read_frame` blocked indefinitely, preventing both automatic
     // reconnection (Requirement 6.1) and cooperative shutdown via
     // `CancellationToken` (Requirements 3.6, 6.6), since cancellation is only
-    // checked between packets.
-    let mut options = ffmpeg_next::Dictionary::new();
-    options.set("rtsp_transport", "tcp");
-    // Socket timeout in microseconds. The option name changed between FFmpeg
-    // versions (`stimeout` up to 4.x/5.x, `timeout` from 6.x/7.x on for the RTSP
-    // demuxer); setting both guarantees the effect regardless of the linked libav
-    // version. Unrecognized options are simply ignored.
-    options.set("stimeout", "5000000");
-    options.set("timeout", "5000000");
-
-    let mut input_ctx = match ffmpeg_next::format::input_with_dictionary(rtsp_url, options) {
+    // checked between packets. Only the protocols, formats and codecs of
+    // cameras are allowed (see `input`).
+    let mut input_ctx = match super::input::open(rtsp_url, STREAM_TIMEOUT) {
         Ok(ctx) => ctx,
         Err(err) => {
             tracing::error!(rtsp_url = %safe_url, error = %err, "failed to open the RTSP stream");
@@ -422,6 +416,11 @@ fn decode_stream(
                 return StopReason::Failure;
             }
         };
+        let codec = stream.parameters().id();
+        if !super::input::is_allowed_video(codec) {
+            tracing::error!(rtsp_url = %safe_url, codec = ?codec, "video codec not supported");
+            return StopReason::Failure;
+        }
         stream.index()
     };
 
