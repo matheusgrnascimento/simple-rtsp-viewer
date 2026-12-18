@@ -13,6 +13,9 @@ mod payload;
 mod ui;
 
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 const VERSION: &str = env!("APP_VERSION");
 
@@ -23,6 +26,15 @@ pub enum Mode {
 }
 
 fn main() {
+    // The setup usually runs from the Downloads folder (and the uninstaller
+    // from a copy in the temporary folder), where anyone could have left a DLL
+    // named like a system one. Every DLL loaded from now on comes only from
+    // System32; the ones the executable imports are covered by the
+    // /DEPENDENTLOADFLAG set in build.rs.
+    // SAFETY: a plain process-wide setting, made before any other thread or
+    // DLL load.
+    // Without it (Windows 7 lacking KB2533623) the setup carries on as before.
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let mode = if has("--uninstall") {

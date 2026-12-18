@@ -29,6 +29,12 @@ fn main() {
         root.join("Cargo.toml").display()
     );
     println!("cargo:rustc-env=APP_VERSION={version}");
+    // The DLLs the setup imports load only from System32, never from the folder
+    // it runs in (Downloads, usually): Windows looks there first, so a planted
+    // d2d1.dll or dwrite.dll would run inside the setup. In build.rs rather
+    // than .cargo/config.toml because build-installer.ps1 sets RUSTFLAGS,
+    // which replaces the config's flags.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     println!("cargo:rerun-if-env-changed=SETUP_PAYLOAD_DIR");
     let mut blob = Vec::new();
     if let Some(dir) = env::var_os("SETUP_PAYLOAD_DIR").map(PathBuf::from) {
