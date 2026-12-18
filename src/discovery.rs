@@ -2,9 +2,15 @@
 //!
 //! In two stages: first it tries to open the RTSP port on every address of the
 //! network interfaces' subnets (parallel TCP connections with a short timeout);
-//! then, only on the addresses that answered, it opens the video paths with the
-//! default login through FFmpeg, to confirm it is a camera and read the
-//! resolution. Each subnet is limited to a /24 (254 addresses).
+//! then, only on the addresses that answered, it opens the video paths through
+//! FFmpeg, to confirm it is a camera and read the resolution. Each subnet is
+//! limited to a /24 (254 addresses).
+//!
+//! The scan itself never sends a login. In RTSP the server picks how the client
+//! authenticates, and any device on the network listening on the port could ask
+//! for "Basic" authentication and receive the password in plain text. Devices
+//! that ask for a login are listed as such, and get the default login only when
+//! the user chooses to test them (`test_login`).
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -16,6 +22,7 @@ use tokio::task::JoinSet;
 
 use crate::credentials::Credentials;
 use crate::rtsp_url;
+use crate::streaming::input;
 
 /// Timeout for the RTSP port to accept the connection. On a local network a
 /// camera answers within a few milliseconds.
@@ -24,8 +31,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
 const PORT_SCAN_CONCURRENCY: usize = 128;
 /// Cameras tested by FFmpeg at the same time.
 const PROBE_CONCURRENCY: usize = 6;
-/// FFmpeg network timeout when testing a path, in microseconds.
-const PROBE_TIMEOUT_MICROS: &str = "4000000";
+/// FFmpeg network timeout when testing a path.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Video found on an RTSP path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,14 +48,62 @@ impl std::fmt::Display for VideoInfo {
     }
 }
 
-/// Address with the RTSP port open and the result of testing the paths.
+/// Address with the RTSP port open and what testing its paths found.
 #[derive(Debug, Clone)]
 pub struct FoundDevice {
     pub ip: Ipv4Addr,
-    /// Main stream, or the reason it did not open.
-    pub main: Result<VideoInfo, String>,
-    /// Substream, if configured and if it opened.
-    pub sub: Option<VideoInfo>,
+    pub state: DeviceState,
+}
+
+/// What is known about a device with the RTSP port open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceState {
+    /// Its video opened without a login.
+    Open {
+        main: VideoInfo,
+        /// Substream, if configured and if it opened.
+        sub: Option<VideoInfo>,
+    },
+    /// It asked for a login; it has not been sent one.
+    NeedsLogin,
+    /// The default login is being tested on it.
+    Testing,
+    /// Its video opened with the default login.
+    Verified {
+        main: VideoInfo,
+        sub: Option<VideoInfo>,
+    },
+    /// Not usable: the reason (path not found, login refused...).
+    Failed(String),
+}
+
+impl DeviceState {
+    /// The main stream and substream, when the video opened.
+    pub fn video(&self) -> Option<(&VideoInfo, Option<&VideoInfo>)> {
+        match self {
+            DeviceState::Open { main, sub } | DeviceState::Verified { main, sub } => {
+                Some((main, sub.as_ref()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Why a path did not open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeError {
+    /// The device asked for a login, or refused the one sent.
+    Login,
+    Other(String),
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProbeError::Login => f.write_str("login refused"),
+            ProbeError::Other(reason) => f.write_str(reason),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +136,6 @@ pub struct ScanRequest {
     pub port: u16,
     pub main_path: String,
     pub sub_path: Option<String>,
-    pub credentials: Option<Credentials>,
 }
 
 /// Starts the scan in the background (needs an active tokio runtime) and
@@ -122,16 +176,22 @@ pub fn start_scan(
 /// Tests an RTSP path through FFmpeg and reads the video. Blocking: call it on
 /// its own thread (e.g. `spawn_blocking`).
 pub fn probe(url: &str) -> Result<VideoInfo, String> {
-    let mut options = ffmpeg_next::Dictionary::new();
-    options.set("rtsp_transport", "tcp");
-    options.set("timeout", PROBE_TIMEOUT_MICROS);
+    open_video(url).map_err(|err| err.to_string())
+}
 
-    let input = ffmpeg_next::format::input_with_dictionary(url, options).map_err(describe_error)?;
+fn open_video(url: &str) -> Result<VideoInfo, ProbeError> {
+    let input = input::open(url, PROBE_TIMEOUT).map_err(describe_error)?;
     let stream = input
         .streams()
         .best(ffmpeg_next::media::Type::Video)
-        .ok_or_else(|| "no video on this path".to_owned())?;
+        .ok_or_else(|| ProbeError::Other("no video on this path".to_owned()))?;
     let parameters = stream.parameters();
+    if !input::is_allowed_video(parameters.id()) {
+        return Err(ProbeError::Other(format!(
+            "unsupported video ({})",
+            parameters.id().name().to_uppercase()
+        )));
+    }
     // SAFETY: reads fields of a valid `AVCodecParameters` while `input` is
     // open.
     let (width, height) = unsafe {
@@ -146,13 +206,13 @@ pub fn probe(url: &str) -> Result<VideoInfo, String> {
 }
 
 /// Short message for the most common errors when opening an RTSP path.
-fn describe_error(err: ffmpeg_next::Error) -> String {
+fn describe_error(err: ffmpeg_next::Error) -> ProbeError {
     match err {
         ffmpeg_next::Error::HttpUnauthorized | ffmpeg_next::Error::HttpForbidden => {
-            "login refused".to_owned()
+            ProbeError::Login
         }
-        ffmpeg_next::Error::HttpNotFound => "path not found".to_owned(),
-        other => other.to_string(),
+        ffmpeg_next::Error::HttpNotFound => ProbeError::Other("path not found".to_owned()),
+        other => ProbeError::Other(other.to_string()),
     }
 }
 
@@ -213,9 +273,12 @@ async fn run_scan(
         let request = request.clone();
         probes.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok()?;
-            tokio::task::spawn_blocking(move || probe_device(ip, &request))
-                .await
-                .ok()
+            tokio::task::spawn_blocking(move || FoundDevice {
+                ip,
+                state: probe_device(ip, &request, None),
+            })
+            .await
+            .ok()
         });
     }
     while let Some(result) = probes.join_next().await {
@@ -264,16 +327,77 @@ async fn find_open_ports(
     open
 }
 
-fn probe_device(ip: Ipv4Addr, request: &ScanRequest) -> FoundDevice {
+/// Tests the paths of `ip`, with `credentials` or without any login.
+fn probe_device(
+    ip: Ipv4Addr,
+    request: &ScanRequest,
+    credentials: Option<&Credentials>,
+) -> DeviceState {
     let host = ip.to_string();
-    let url = |path: &str| rtsp_url::build(&host, request.port, path, request.credentials.as_ref());
+    let url = |path: &str| rtsp_url::build(&host, request.port, path, credentials);
 
-    let main = probe(&url(&request.main_path));
-    let sub = match (&main, &request.sub_path) {
-        (Ok(_), Some(sub_path)) => probe(&url(sub_path)).ok(),
-        _ => None,
+    let main = match open_video(&url(&request.main_path)) {
+        Ok(main) => main,
+        Err(ProbeError::Login) if credentials.is_none() => return DeviceState::NeedsLogin,
+        Err(err) => return DeviceState::Failed(err.to_string()),
     };
-    FoundDevice { ip, main, sub }
+    let sub = request
+        .sub_path
+        .as_ref()
+        .and_then(|sub_path| open_video(&url(sub_path)).ok());
+    if credentials.is_some() {
+        DeviceState::Verified { main, sub }
+    } else {
+        DeviceState::Open { main, sub }
+    }
+}
+
+/// Tests the default login on the devices at `ips`, which the user chose
+/// (they asked for a login during the scan). Each one shows `Testing` and
+/// then the result, in `progress`. Needs an active tokio runtime.
+pub fn test_login(
+    progress: &SharedProgress,
+    ips: Vec<Ipv4Addr>,
+    request: ScanRequest,
+    credentials: Credentials,
+    on_progress: impl Fn() + Send + Sync + 'static,
+) {
+    let on_progress: Arc<dyn Fn() + Send + Sync> = Arc::new(on_progress);
+    set_state(progress, &on_progress, &ips, || DeviceState::Testing);
+
+    let semaphore = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+    for ip in ips {
+        let semaphore = semaphore.clone();
+        let request = request.clone();
+        let credentials = credentials.clone();
+        let progress = progress.clone();
+        let on_progress = on_progress.clone();
+        tokio::spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            let state =
+                tokio::task::spawn_blocking(move || probe_device(ip, &request, Some(&credentials)))
+                    .await
+                    .unwrap_or_else(|err| DeviceState::Failed(err.to_string()));
+            set_state(&progress, &on_progress, &[ip], || state.clone());
+        });
+    }
+}
+
+fn set_state(
+    progress: &SharedProgress,
+    on_progress: &Arc<dyn Fn() + Send + Sync>,
+    ips: &[Ipv4Addr],
+    state: impl Fn() -> DeviceState,
+) {
+    update(progress, on_progress, |progress| {
+        for device in &mut progress.found {
+            if ips.contains(&device.ip) {
+                device.state = state();
+            }
+        }
+    });
 }
 
 fn update(
@@ -312,6 +436,89 @@ mod tests {
         assert_eq!(hosts.first(), Some(&Ipv4Addr::new(192, 168, 1, 65)));
         assert!(hosts_in_network(Ipv4Addr::new(192, 168, 1, 1), 31).is_empty());
         assert!(hosts_in_network(Ipv4Addr::new(192, 168, 1, 1), 32).is_empty());
+    }
+
+    /// A fake RTSP device that asks for "Basic" authentication (which would
+    /// get it the password in plain text) on every request, and records the
+    /// requests it gets. Returns its port and the recorded requests.
+    fn basic_auth_device() -> (u16, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let recorded = recorded.clone();
+                std::thread::spawn(move || {
+                    let mut pending = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    while let Ok(read) = stream.read(&mut buffer) {
+                        if read == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&buffer[..read]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let request = String::from_utf8_lossy(&pending[..end]).into_owned();
+                            pending.drain(..end + 4);
+                            let cseq = request
+                                .lines()
+                                .find_map(|line| line.strip_prefix("CSeq:"))
+                                .map_or("0", str::trim)
+                                .to_owned();
+                            recorded.lock().expect("requests").push(request);
+                            let reply = format!(
+                                "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n\
+                                 WWW-Authenticate: Basic realm=\"camera\"\r\n\
+                                 Content-Length: 0\r\n\r\n"
+                            );
+                            if stream.write_all(reply.as_bytes()).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, requests)
+    }
+
+    #[test]
+    fn the_scan_never_sends_the_login_and_testing_it_does() {
+        ffmpeg_next::init().expect("FFmpeg initializes");
+        let (port, requests) = basic_auth_device();
+        let request = ScanRequest {
+            port,
+            main_path: "/stream1".to_owned(),
+            sub_path: Some("/stream2".to_owned()),
+        };
+        let ip = Ipv4Addr::LOCALHOST;
+        let login = Credentials {
+            username: "admin".to_owned(),
+            password: "secret".to_owned(),
+        };
+
+        assert_eq!(probe_device(ip, &request, None), DeviceState::NeedsLogin);
+        let anonymous = requests.lock().expect("requests").clone();
+        assert!(!anonymous.is_empty(), "the device was not contacted");
+        assert!(
+            anonymous
+                .iter()
+                .all(|r| !r.to_ascii_lowercase().contains("authorization")),
+            "the scan sent a login: {anonymous:?}"
+        );
+
+        // Only the explicit test sends it (and this device refuses it).
+        assert_eq!(
+            probe_device(ip, &request, Some(&login)),
+            DeviceState::Failed("login refused".to_owned())
+        );
+        let all = requests.lock().expect("requests").clone();
+        assert!(all
+            .iter()
+            .any(|r| r.to_ascii_lowercase().contains("authorization: basic")));
     }
 
     #[test]

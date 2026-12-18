@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::credentials::Credentials;
-use crate::discovery::{self, ScanRequest, ScanStage, SharedProgress, VideoInfo};
+use crate::discovery::{self, DeviceState, ScanRequest, ScanStage, SharedProgress, VideoInfo};
 use crate::import;
 use crate::rtsp_url;
 use crate::store::{self, CameraAuth, ScanSettings, StoredCamera};
@@ -460,7 +460,7 @@ impl ScanDialog {
         })
     }
 
-    fn start(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>) {
+    fn start(&mut self, ctx: &egui::Context) {
         let settings = match self.settings() {
             Ok(settings) => settings,
             Err(err) => {
@@ -471,12 +471,7 @@ impl ScanDialog {
         self.error = None;
         self.selection.clear();
 
-        let request = ScanRequest {
-            port: settings.port,
-            main_path: settings.main_path.clone(),
-            sub_path: Some(settings.sub_path.clone()).filter(|path| !path.is_empty()),
-            credentials: env.shared.cloned(),
-        };
+        let request = scan_request(&settings);
         let ctx = ctx.clone();
         self.progress = Some(discovery::start_scan(request, move || {
             ctx.request_repaint()
@@ -501,13 +496,15 @@ impl ScanDialog {
                 ui,
                 env,
                 "Looks for the RTSP port on every address of your local network and tests \
-                 the video paths with the default login.",
+                 the video paths without a login. Devices that ask for one get the default \
+                 login only when you test them.",
             );
             if env.shared.is_none() {
                 ui.add_space(4.0);
                 ui.colored_label(
                     env.palette.critical_text,
-                    "Default login not set: only cameras without a password will be found.",
+                    "Default login not set: cameras that ask for a login can be found but not \
+                     tested.",
                 );
             }
             ui.add_space(8.0);
@@ -540,7 +537,7 @@ impl ScanDialog {
                     .add_enabled(!running, accent_button(label, env.palette))
                     .clicked()
                 {
-                    self.start(ctx, env);
+                    self.start(ctx);
                 }
                 if let Some(progress) = &snapshot {
                     if !progress.networks.is_empty() {
@@ -599,26 +596,57 @@ impl ScanDialog {
             return;
         }
 
+        let already_added = |device: &discovery::FoundDevice| {
+            let ip = device.ip.to_string();
+            env.cameras
+                .iter()
+                .any(|camera| camera.host == ip && camera.port == port)
+        };
+        let mut to_test: Option<Vec<Ipv4Addr>> = None;
+        let needs_login: Vec<Ipv4Addr> = progress
+            .found
+            .iter()
+            .filter(|device| device.state == DeviceState::NeedsLogin && !already_added(device))
+            .map(|device| device.ip)
+            .collect();
+        if progress.stage == ScanStage::Done && !needs_login.is_empty() {
+            secondary_text(
+                ui,
+                env,
+                &format!(
+                    "{} device(s) asked for a login. Test only the ones you recognize: \
+                     testing sends them the default login.",
+                    needs_login.len()
+                ),
+            );
+            let test_all = ui
+                .add_enabled(
+                    env.shared.is_some(),
+                    egui::Button::new(format!(
+                        "Test the default login on all {}",
+                        needs_login.len()
+                    )),
+                )
+                .on_disabled_hover_text("Set the default login first.");
+            if test_all.clicked() {
+                to_test = Some(needs_login.clone());
+            }
+            ui.add_space(4.0);
+        }
+
         egui::ScrollArea::vertical()
             .max_height(260.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for device in &progress.found {
                     let ip = device.ip.to_string();
-                    let already_added = env
-                        .cameras
-                        .iter()
-                        .any(|camera| camera.host == ip && camera.port == port);
+                    if already_added(device) && !matches!(device.state, DeviceState::Failed(_)) {
+                        secondary_text(ui, env, &format!("{ip} · already in the list"));
+                        continue;
+                    }
 
-                    match &device.main {
-                        Ok(info) if already_added => {
-                            secondary_text(
-                                ui,
-                                env,
-                                &format!("{ip} · {info} · already in the list"),
-                            );
-                        }
-                        Ok(info) => {
+                    match &device.state {
+                        DeviceState::Open { main, sub } | DeviceState::Verified { main, sub } => {
                             let entry =
                                 self.selection
                                     .entry(device.ip)
@@ -632,20 +660,65 @@ impl ScanDialog {
                                     egui::TextEdit::singleline(&mut entry.name)
                                         .desired_width(140.0),
                                 );
-                                let sub = device
-                                    .sub
+                                let sub = sub
                                     .as_ref()
                                     .map(|sub| format!(" · substream {}×{}", sub.width, sub.height))
                                     .unwrap_or_else(|| " · no substream".to_owned());
-                                ui.label(format!("{ip} · {info}{sub}"));
+                                let open = if matches!(device.state, DeviceState::Open { .. }) {
+                                    " · no login"
+                                } else {
+                                    ""
+                                };
+                                ui.label(format!("{ip} · {main}{sub}{open}"));
                             });
                         }
-                        Err(err) => {
+                        DeviceState::NeedsLogin => {
+                            ui.horizontal(|ui| {
+                                secondary_text(ui, env, &format!("{ip} · asks for a login"));
+                                let test = ui
+                                    .add_enabled(
+                                        env.shared.is_some(),
+                                        egui::Button::new("Test login"),
+                                    )
+                                    .on_hover_text("Sends the default login to this device.")
+                                    .on_disabled_hover_text("Set the default login first.");
+                                if test.clicked() {
+                                    to_test = Some(vec![device.ip]);
+                                }
+                            });
+                        }
+                        DeviceState::Testing => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                secondary_text(
+                                    ui,
+                                    env,
+                                    &format!("{ip} · testing the default login…"),
+                                );
+                            });
+                        }
+                        DeviceState::Failed(err) => {
                             secondary_text(ui, env, &format!("{ip} · port open, but {err}"));
                         }
                     }
                 }
             });
+
+        if let (Some(ips), Some(shared), Some(settings), Some(shared_progress)) = (
+            to_test,
+            env.shared,
+            self.scanned_with.as_ref(),
+            self.progress.as_ref(),
+        ) {
+            let ctx = ui.ctx().clone();
+            discovery::test_login(
+                shared_progress,
+                ips,
+                scan_request(settings),
+                shared.clone(),
+                move || ctx.request_repaint(),
+            );
+        }
     }
 
     /// Cameras checked to be added, ready to save.
@@ -656,8 +729,8 @@ impl ScanDialog {
         progress
             .found
             .iter()
-            .filter(|device| device.main.is_ok())
             .filter_map(|device| {
+                let (_, sub) = device.state.video()?;
                 let selection = self.selection.get(&device.ip)?;
                 selection.checked.then(|| StoredCamera {
                     id: store::new_camera_id(),
@@ -665,15 +738,27 @@ impl ScanDialog {
                     host: device.ip.to_string(),
                     port: scan.port,
                     main_path: scan.main_path.clone(),
-                    sub_path: device
-                        .sub
-                        .as_ref()
+                    sub_path: sub
                         .map(|_| scan.sub_path.clone())
                         .filter(|path| !path.is_empty()),
-                    auth: CameraAuth::Shared,
+                    // A camera that opened without a login is never sent one.
+                    auth: if matches!(device.state, DeviceState::Open { .. }) {
+                        CameraAuth::None
+                    } else {
+                        CameraAuth::Shared
+                    },
                 })
             })
             .collect()
+    }
+}
+
+/// What a scan with `settings` looks for.
+fn scan_request(settings: &ScanSettings) -> ScanRequest {
+    ScanRequest {
+        port: settings.port,
+        main_path: settings.main_path.clone(),
+        sub_path: Some(settings.sub_path.clone()).filter(|path| !path.is_empty()),
     }
 }
 
@@ -701,9 +786,20 @@ fn show_scan_progress(
             let cameras = progress
                 .found
                 .iter()
-                .filter(|device| device.main.is_ok())
+                .filter(|device| device.state.video().is_some())
                 .count();
-            format!("Scan finished: {cameras} camera(s) responding.")
+            let asking = progress
+                .found
+                .iter()
+                .filter(|device| device.state == DeviceState::NeedsLogin)
+                .count();
+            if asking == 0 {
+                format!("Scan finished: {cameras} camera(s) responding.")
+            } else {
+                format!(
+                    "Scan finished: {cameras} camera(s) responding, {asking} asking for a login."
+                )
+            }
         }
     };
     ui.add(egui::ProgressBar::new(fraction).text(text));
