@@ -32,7 +32,7 @@ use windows::Win32::UI::Shell::{
     SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
+    EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
 };
 
 use crate::app::{
@@ -146,9 +146,10 @@ struct Windows {
 unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `lparam` is the `Windows` that `close_running_app` passed.
     let windows = unsafe { &mut *(lparam.0 as *mut Windows) };
-    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        windows.list.push(hwnd);
-    }
+    // Hidden windows too: while the app runs in the background its window is
+    // hidden, and the hidden window of its notification area icon is the one
+    // that closes it for real (the main window's close only hides it).
+    windows.list.push(hwnd);
     BOOL::from(true)
 }
 
