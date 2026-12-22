@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::window_mode::{PixelRect, Request};
+use crate::window_mode::{PixelRect, Request, SavedWindow};
 
 #[cfg(windows)]
 use windows_sys::Win32::{
@@ -42,8 +42,8 @@ use windows_sys::Win32::{
             SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
             TranslateMessage, ASFW_ANY, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
             SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-            SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_APP, WM_CLOSE,
-            WM_CONTEXTMENU, WM_DESTROY, WNDCLASSW, WS_OVERLAPPED,
+            SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
+            WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WNDCLASSW, WS_OVERLAPPED,
         },
     },
 };
@@ -199,6 +199,60 @@ pub struct Window(isize);
 pub struct Placement {
     #[cfg(windows)]
     placement: WINDOWPLACEMENT,
+}
+
+impl Placement {
+    /// What to keep between runs; `None` for a minimized window.
+    pub fn to_saved(self) -> Option<SavedWindow> {
+        #[cfg(windows)]
+        {
+            let RECT {
+                left,
+                top,
+                right,
+                bottom,
+            } = self.placement.rcNormalPosition;
+            let show = self.placement.showCmd;
+            (show != SW_SHOWMINIMIZED as u32).then_some(SavedWindow {
+                rect: PixelRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                maximized: show == SW_SHOWMAXIMIZED as u32,
+            })
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
+    /// The placement a previous run kept.
+    pub fn from_saved(saved: SavedWindow) -> Self {
+        #[cfg(windows)]
+        {
+            // SAFETY: a plain struct, valid when zeroed.
+            let mut placement: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+            placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            placement.showCmd = if saved.maximized {
+                SW_SHOWMAXIMIZED as u32
+            } else {
+                SW_SHOWNORMAL as u32
+            };
+            placement.rcNormalPosition = RECT {
+                left: saved.rect.left,
+                top: saved.rect.top,
+                right: saved.rect.right,
+                bottom: saved.rect.bottom,
+            };
+            Self { placement }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = saved;
+            Self {}
+        }
+    }
 }
 
 impl Window {

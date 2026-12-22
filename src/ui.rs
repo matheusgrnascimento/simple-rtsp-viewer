@@ -30,11 +30,11 @@ use crate::pixel::{self, border_rect, hairline_stroke, snap_pos, snap_rect};
 use crate::probe::Probe;
 use crate::shell::{self, Placement, Shell, Window};
 use crate::sidebar::{self, AudioControls, CameraEntry, SidebarAction, SidebarInput, Viewing};
-use crate::store::{self, CameraLibrary, LibraryWriter};
+use crate::store::{self, CameraLibrary, LibraryWriter, Preferences};
 use crate::streaming::{StreamChannels, StreamManagerHandle};
 use crate::theme;
 use crate::widgets;
-use crate::window_mode::{self, Mode, Request, Step};
+use crate::window_mode::{self, Mode, Request, SavedWindow, Step};
 use crate::zoom::{self, Zoom};
 
 /// How long a toast (the short confirmation popup) stays on screen, counting
@@ -51,6 +51,11 @@ const AUDIO_REOPEN_DELAY: Duration = Duration::from_millis(500);
 const AUDIO_RETRY_DELAY: Duration = Duration::from_secs(3);
 /// Start of the error shown when there is no sound output.
 const AUDIO_UNAVAILABLE: &str = "The camera sound is unavailable";
+
+/// How often the choices the app remembers (volume, sidebar, window) are
+/// compared with the saved ones. They are written only when they changed, so a
+/// drag of the volume or of the window does not write on every frame.
+const PREFERENCES_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Maximum width of a toast; longer messages wrap.
 const TOAST_MAX_WIDTH: f32 = 420.0;
@@ -133,8 +138,8 @@ struct ActiveStream {
 }
 
 /// Sound of the enlarged camera: the output device, opened the first time it
-/// is needed, and the user's mute and volume choices (kept while the app is
-/// open, across cameras).
+/// is needed, and the user's mute and volume choices (the same for every
+/// camera, and remembered between runs).
 struct AudioState {
     output: Option<AudioOutput>,
     /// Opens the output device. A field so tests do not touch a real device.
@@ -153,15 +158,15 @@ struct AudioState {
 }
 
 impl AudioState {
-    fn new() -> Self {
+    fn new(preferences: &Preferences) -> Self {
         Self {
             output: None,
             open: AudioOutput::open,
             open_failed: false,
             retry_at: None,
             playing: false,
-            muted: false,
-            volume: audio::DEFAULT_VOLUME,
+            muted: preferences.muted,
+            volume: preferences.volume(),
         }
     }
 }
@@ -428,6 +433,8 @@ pub struct SimpleRtspViewerApp {
     look: Look,
     /// The window: what it shows and the changes between modes.
     window: WindowState,
+    /// When to compare the remembered choices with the saved ones again.
+    preferences_check_at: Instant,
 }
 
 /// What the window shows and how it gets there (see `window_mode`).
@@ -441,9 +448,11 @@ struct WindowState {
     transition: Option<Step>,
     /// Requests waiting for the current change of mode to finish.
     pending: VecDeque<Request>,
-    /// Size and position of the full app window, saved when it becomes the
-    /// miniplayer, to put it back afterwards.
+    /// Where to put the full app window the next time it shows: where it was
+    /// before it became the miniplayer, or in the previous run.
     full_placement: Option<Placement>,
+    /// Where the window was just put, to check in the next step.
+    placed: Option<Placement>,
     /// Only the video, on the whole screen, without the sidebar or the title
     /// bar.
     full_screen: bool,
@@ -464,6 +473,7 @@ impl WindowState {
             transition: None,
             pending: VecDeque::new(),
             full_placement: None,
+            placed: None,
             full_screen: false,
             full_screen_applied: false,
             shell: None,
@@ -519,13 +529,14 @@ impl SimpleRtspViewerApp {
     /// `StreamManagerHandle::new` needs an active tokio runtime on the current
     /// thread; the commands sent here are synchronous.
     pub fn new(library: CameraLibrary, stream_manager_handle: StreamManagerHandle) -> Self {
+        let preferences = &library.data.preferences;
         let mut app = Self {
             cameras: Vec::new(),
             streams: HashMap::new(),
             textures: HashMap::new(),
             statuses: HashMap::new(),
             dragging: None,
-            sidebar_collapsed: false,
+            sidebar_collapsed: preferences.sidebar_collapsed,
             content_rect: egui::Rect::NOTHING,
             probe: Probe::default(),
             enlarged: None,
@@ -533,14 +544,15 @@ impl SimpleRtspViewerApp {
             zoom: Zoom::default(),
             high_resolution: false,
             stream_manager_handle,
+            audio: AudioState::new(preferences),
             library_writer: LibraryWriter::start(library.path.clone()),
             library,
             dialog: None,
             notice: None,
             toast: None,
-            audio: AudioState::new(),
             look: Look::new(true),
             window: WindowState::new(),
+            preferences_check_at: Instant::now() + PREFERENCES_INTERVAL,
         };
         app.rebuild_cameras();
         app
@@ -2278,9 +2290,62 @@ impl eframe::App for SimpleRtspViewerApp {
 impl SimpleRtspViewerApp {
     /// Connects the notification area icon. Without it (in tests) the window
     /// stays in the full app mode and its close button closes the app.
+    ///
+    /// Puts the window where it was in the previous run, unseen (cloaked) until
+    /// it is in place, with the last steps of a change of mode.
     pub fn with_shell(mut self, shell: Arc<Shell>) -> Self {
         self.window.shell = Some(shell);
+        let saved = self
+            .library
+            .data
+            .preferences
+            .window
+            .filter(SavedWindow::is_usable);
+        if let (Some(saved), Some(window)) = (saved, self.window.handle()) {
+            window.set_cloaked(true);
+            self.window.full_placement = Some(Placement::from_saved(saved));
+            self.window.transition = Some(Step::Place);
+        }
         self
+    }
+
+    /// Runs once per frame: every `PREFERENCES_INTERVAL`, saves the remembered
+    /// choices that changed.
+    fn remember_preferences(&mut self, now: Instant) {
+        if now >= self.preferences_check_at {
+            self.preferences_check_at = now + PREFERENCES_INTERVAL;
+            self.save_preferences();
+        }
+    }
+
+    /// Saves the volume, the sidebar and the window, if any changed.
+    fn save_preferences(&mut self) {
+        let saved = &self.library.data.preferences;
+        let current = Preferences {
+            volume_percent: store::volume_to_percent(self.audio.volume),
+            muted: self.audio.muted,
+            sidebar_collapsed: self.sidebar_collapsed,
+            window: self.window_to_remember().or(saved.window),
+        };
+        if current != *saved {
+            self.library.data.preferences = current;
+            self.persist_library();
+        }
+    }
+
+    /// Size and position of the full app window, while it shows as one: not as
+    /// the miniplayer, in full screen, minimized or on its way to another mode.
+    fn window_to_remember(&self) -> Option<SavedWindow> {
+        let window = &self.window;
+        let settled = window.mode == Mode::Full
+            && window.layout == Mode::Full
+            && window.transition.is_none()
+            && !window.full_screen
+            && !window.full_screen_applied;
+        if !settled {
+            return None;
+        }
+        window.handle()?.placement()?.to_saved()
     }
 
     /// Runs once per frame, before drawing: turns the close button into
@@ -2313,21 +2378,25 @@ impl SimpleRtspViewerApp {
     fn apply_request(&mut self, ctx: &egui::Context, request: Request) {
         let window = self.window.handle();
         let Some(target) = window_mode::next_mode(self.window.mode, request) else {
+            self.save_preferences();
             self.window.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         };
 
-        if target != Mode::Full && self.window.full_screen {
-            // Leaves the full screen first, unseen: the window gets its own size
-            // and title bar back at the end of this frame, and the request goes
-            // on in the next one.
-            if let Some(window) = window {
-                window.set_cloaked(true);
+        if target != Mode::Full {
+            if self.window.full_screen {
+                // Leaves the full screen first, unseen: the window gets its own
+                // size and title bar back at the end of this frame, and the
+                // request goes on in the next one.
+                if let Some(window) = window {
+                    window.set_cloaked(true);
+                }
+                self.window.full_screen = false;
+                self.window.pending.push_front(request);
+                return;
             }
-            self.window.full_screen = false;
-            self.window.pending.push_front(request);
-            return;
+            self.save_preferences();
         }
 
         if target == Mode::Hidden {
@@ -2395,10 +2464,9 @@ impl SimpleRtspViewerApp {
                         }
                     }
                     Mode::Full => {
-                        if self.window.layout != Mode::Full {
-                            if let Some(placement) = &self.window.full_placement {
-                                window.set_placement(placement);
-                            }
+                        if let Some(placement) = self.window.full_placement.take() {
+                            window.set_placement(&placement);
+                            self.window.placed = Some(placement);
                         }
                     }
                     Mode::Hidden => {}
@@ -2406,6 +2474,14 @@ impl SimpleRtspViewerApp {
                 self.window.layout = self.window.mode;
             }
             Step::Reveal => {
+                // On a screen with another scale, moving the window there also
+                // resized it: now that it is there, the size sticks.
+                if let Some(placed) = self.window.placed.take() {
+                    let now = window.placement().and_then(Placement::to_saved);
+                    if now != placed.to_saved() {
+                        window.set_placement(&placed);
+                    }
+                }
                 window.set_cloaked(false);
                 window.focus();
             }
@@ -2567,6 +2643,7 @@ impl SimpleRtspViewerApp {
     fn ui(&mut self, ctx: &egui::Context) -> bool {
         let received_update = self.drain_camera_events(ctx);
         self.recover_audio(Instant::now());
+        self.remember_preferences(Instant::now());
         if self.window.mode == Mode::Mini {
             self.draw_miniplayer(ctx);
             return received_update;
@@ -2992,6 +3069,42 @@ mod tests {
             assert_eq!(app.window.mode, Mode::Hidden);
         });
     }
+
+    #[test]
+    fn volume_mute_and_sidebar_are_remembered() {
+        with_app(vec![stored("a", "/main-a", None)], |app| {
+            assert_eq!(app.audio.volume, audio::DEFAULT_VOLUME);
+            app.set_volume(0.8);
+            app.set_muted(true);
+            app.sidebar_collapsed = true;
+
+            // Not on every frame, but soon.
+            let before = app.library.data.preferences.clone();
+            app.remember_preferences(app.preferences_check_at - Duration::from_millis(1));
+            assert_eq!(app.library.data.preferences, before);
+            app.remember_preferences(app.preferences_check_at);
+            let saved = app.library.data.preferences.clone();
+            assert_eq!(saved.volume_percent, 80);
+            assert!(saved.muted && saved.sidebar_collapsed);
+
+            // The next run starts with them.
+            let next = SimpleRtspViewerApp::new(
+                CameraLibrary {
+                    path: app.library.path.clone(),
+                    data: store::StoreData {
+                        preferences: saved,
+                        ..store::StoreData::default()
+                    },
+                    shared: None,
+                    own: HashMap::new(),
+                },
+                app.stream_manager_handle.clone(),
+            );
+            assert!((next.audio.volume - 0.8).abs() < 1e-6);
+            assert!(next.audio.muted && next.sidebar_collapsed);
+        });
+    }
+
     #[test]
     fn zoom_is_reset_when_the_enlarged_camera_changes() {
         let cameras = vec![stored("a", "/main-a", None), stored("b", "/main-b", None)];

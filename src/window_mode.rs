@@ -2,6 +2,8 @@
 //! (running in the background, with only the notification area icon). Pure
 //! logic, without Windows calls, so it can be tested without a window.
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::Camera;
 
 /// What the window shows.
@@ -65,12 +67,39 @@ pub fn mini_window_size() -> [f32; 2] {
 }
 
 /// Rectangle in physical pixels, as Windows uses for window positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PixelRect {
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+/// Size and position of the full app window, kept between runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWindow {
+    /// The window when it is not maximized.
+    pub rect: PixelRect,
+    pub maximized: bool,
+}
+
+/// Limits of a believable saved window side, in physical pixels.
+const SAVED_SIDE: std::ops::RangeInclusive<i64> = 200..=20_000;
+
+impl SavedWindow {
+    /// The saved size makes sense, so a damaged file cannot leave the window
+    /// too small to use. Windows itself moves a window that would be off every
+    /// screen.
+    pub fn is_usable(&self) -> bool {
+        let PixelRect {
+            left,
+            top,
+            right,
+            bottom,
+        } = self.rect;
+        SAVED_SIDE.contains(&(i64::from(right) - i64::from(left)))
+            && SAVED_SIDE.contains(&(i64::from(bottom) - i64::from(top)))
+    }
 }
 
 /// Where the miniplayer goes: the bottom-right corner of the work area of the
@@ -131,6 +160,25 @@ mod tests {
             name: None,
             substream_url: None,
         }
+    }
+
+    #[test]
+    fn a_damaged_saved_window_is_not_used() {
+        let saved = |left, top, right, bottom| SavedWindow {
+            rect: PixelRect {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            maximized: false,
+        };
+        assert!(saved(100, 100, 1396, 899).is_usable());
+        // On a screen to the left of the main one.
+        assert!(saved(-1900, 0, -600, 800).is_usable());
+        assert!(!saved(0, 0, 0, 0).is_usable());
+        assert!(!saved(500, 500, 100, 100).is_usable());
+        assert!(!saved(i32::MIN, 0, i32::MAX, 800).is_usable());
     }
 
     #[test]

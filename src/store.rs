@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::credentials::Credentials;
 use crate::model::Camera;
 use crate::rtsp_url;
+use crate::window_mode::SavedWindow;
 
 /// App folder inside `%APPDATA%`.
 const APP_FOLDER: &str = "Simple RTSP Viewer";
@@ -86,6 +87,43 @@ impl Default for ScanSettings {
     }
 }
 
+/// Choices the app remembers between runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    /// Volume of the enlarged camera, from 0 to 100.
+    pub volume_percent: u8,
+    pub muted: bool,
+    /// The sidebar shows only icons.
+    pub sidebar_collapsed: bool,
+    /// Size and position of the window; unset until it was shown once.
+    pub window: Option<SavedWindow>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            volume_percent: volume_to_percent(crate::audio::DEFAULT_VOLUME),
+            muted: false,
+            sidebar_collapsed: false,
+            window: None,
+        }
+    }
+}
+
+impl Preferences {
+    /// Volume from 0 to 1, also for a value out of range in the file.
+    pub fn volume(&self) -> f32 {
+        f32::from(self.volume_percent.min(100)) / 100.0
+    }
+}
+
+/// `volume`, from 0 to 1, as stored in the file.
+pub fn volume_to_percent(volume: f32) -> u8 {
+    // In range after the clamp, so the cast cannot cut anything.
+    (volume.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
 /// Content of the library file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreData {
@@ -102,6 +140,8 @@ pub struct StoreData {
     /// in the notification area.
     #[serde(default)]
     pub background_notice_shown: bool,
+    #[serde(default)]
+    pub preferences: Preferences,
 }
 
 /// Loaded library: the stored list and the logins from the vault.
@@ -386,6 +426,38 @@ mod tests {
             assert_eq!(saved.miniplayer_camera, Some(format!("{round}-9")));
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn preferences_are_kept_and_optional_in_the_file() {
+        // A file from a version without preferences, and one with only some.
+        let old: StoreData = serde_json::from_str(r#"{"cameras":[]}"#).unwrap();
+        assert_eq!(old.preferences, Preferences::default());
+        assert!((old.preferences.volume() - crate::audio::DEFAULT_VOLUME).abs() < 1e-6);
+        let some: StoreData =
+            serde_json::from_str(r#"{"preferences":{"muted":true,"volume_percent":250}}"#).unwrap();
+        assert!(some.preferences.muted);
+        assert_eq!(some.preferences.volume(), 1.0);
+
+        let data = StoreData {
+            preferences: Preferences {
+                volume_percent: volume_to_percent(0.333),
+                muted: true,
+                sidebar_collapsed: true,
+                window: Some(SavedWindow {
+                    rect: crate::window_mode::PixelRect {
+                        left: -1900,
+                        top: 10,
+                        right: -600,
+                        bottom: 800,
+                    },
+                    maximized: true,
+                }),
+            },
+            ..StoreData::default()
+        };
+        let text = serde_json::to_string(&data).unwrap();
+        assert_eq!(serde_json::from_str::<StoreData>(&text).unwrap(), data);
     }
 
     #[test]
