@@ -23,6 +23,7 @@ pub const OVERLAY_CHIP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 170)
 /// Glyphs of the Windows icon font (Segoe Fluent Icons / MDL2 Assets).
 pub const ICON_VIDEO: &str = "\u{E714}";
 pub const ICON_BACK_TO_WINDOW: &str = "\u{E73F}";
+pub const ICON_FULL_SCREEN: &str = "\u{E740}";
 pub const ICON_SEARCH: &str = "\u{E721}";
 pub const ICON_IMPORT: &str = "\u{E8B5}";
 pub const ICON_KEY: &str = "\u{E8D7}";

@@ -32,6 +32,8 @@ const ROW_GAP: f32 = 4.0;
 
 /// Hover texts of the actions with a keyboard shortcut.
 const REFRESH_TIP: &str = "Reconnect every camera (F5)";
+const FULL_SCREEN_TIP: &str = "Full screen (F11)";
+
 /// A camera in the list.
 pub struct CameraEntry<'a> {
     pub id: &'a str,
@@ -88,6 +90,7 @@ pub enum SidebarAction {
     Scan,
     Import,
     Refresh,
+    FullScreen,
     SharedLogin,
     /// Close the app (the window's close button only hides it).
     Quit,
@@ -256,6 +259,12 @@ fn expanded(
                     "Refresh",
                     REFRESH_TIP,
                     SidebarAction::Refresh,
+                ),
+                (
+                    theme::ICON_FULL_SCREEN,
+                    "Full screen",
+                    FULL_SCREEN_TIP,
+                    SidebarAction::FullScreen,
                 ),
                 (
                     theme::ICON_KEY,
@@ -496,6 +505,12 @@ fn rail(
                     "R",
                     REFRESH_TIP,
                     SidebarAction::Refresh,
+                ),
+                (
+                    theme::ICON_FULL_SCREEN,
+                    "F",
+                    FULL_SCREEN_TIP,
+                    SidebarAction::FullScreen,
                 ),
                 (
                     theme::ICON_KEY,

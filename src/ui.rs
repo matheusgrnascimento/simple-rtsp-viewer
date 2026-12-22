@@ -182,6 +182,8 @@ enum BlockAction {
     Remove,
     /// Asked to show the camera in the miniplayer, from the context menu.
     ShowInMiniplayer,
+    /// Asked to enter or leave the full screen, from the context menu.
+    FullScreen,
 }
 
 /// How a tile is drawn in this frame.
@@ -213,6 +215,7 @@ enum Command {
     Import,
     SharedLogin,
     Refresh,
+    FullScreen,
     Quit,
 }
 
@@ -441,6 +444,11 @@ struct WindowState {
     /// Size and position of the full app window, saved when it becomes the
     /// miniplayer, to put it back afterwards.
     full_placement: Option<Placement>,
+    /// Only the video, on the whole screen, without the sidebar or the title
+    /// bar.
+    full_screen: bool,
+    /// What the window was last told about the full screen.
+    full_screen_applied: bool,
     /// The notification area icon. `None` in tests, and if the window handle
     /// could not be read: then the close button closes the app.
     shell: Option<Arc<Shell>>,
@@ -456,6 +464,8 @@ impl WindowState {
             transition: None,
             pending: VecDeque::new(),
             full_placement: None,
+            full_screen: false,
+            full_screen_applied: false,
             shell: None,
             quitting: false,
         }
@@ -887,7 +897,9 @@ impl SimpleRtspViewerApp {
     ///
     /// - 1 to 9: enlarge the camera at that position in the grid;
     /// - left and right: the previous and the next camera, with one enlarged;
-    /// - F5: reconnect the cameras.
+    /// - F5: reconnect the cameras;
+    /// - F11: enter or leave the full screen, which Esc also leaves (with a
+    ///   camera enlarged, Esc goes back to the grid first).
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
             return;
@@ -921,7 +933,37 @@ impl SimpleRtspViewerApp {
         if keys::pressed_once(ctx, egui::Key::F5) {
             self.run_command(Command::Refresh);
         }
+        let leave = self.window.full_screen
+            && self.enlarged.is_none()
+            && keys::pressed_once(ctx, egui::Key::Escape);
+        if leave || keys::pressed_once(ctx, egui::Key::F11) {
+            self.toggle_full_screen();
+        }
     }
+
+    /// Enters or leaves the full screen. The window follows at the end of the
+    /// frame (see `apply_full_screen`).
+    fn toggle_full_screen(&mut self) {
+        self.window.full_screen = !self.window.full_screen;
+        // An enlarged camera shows its own hint.
+        if self.window.full_screen && self.enlarged.is_none() {
+            self.show_notice(
+                NoticeKind::Success,
+                "Press F11 or Esc to leave the full screen.",
+            );
+        } else if self.window.full_screen {
+            self.enlarged_since = Some(Instant::now());
+        }
+    }
+
+    /// Tells the window to enter or leave the full screen, when that changed.
+    fn apply_full_screen(&mut self, ctx: &egui::Context) {
+        if self.window.full_screen_applied != self.window.full_screen {
+            self.window.full_screen_applied = self.window.full_screen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.window.full_screen));
+        }
+    }
+
     /// Switches the enlarged camera between its substream and its main stream.
     fn set_high_resolution(&mut self, high: bool) {
         if self.high_resolution != high {
@@ -1083,6 +1125,7 @@ impl SimpleRtspViewerApp {
             SidebarAction::Scan => self.run_command(Command::Scan),
             SidebarAction::Import => self.run_command(Command::Import),
             SidebarAction::Refresh => self.run_command(Command::Refresh),
+            SidebarAction::FullScreen => self.run_command(Command::FullScreen),
             SidebarAction::SharedLogin => self.run_command(Command::SharedLogin),
             SidebarAction::Quit => self.run_command(Command::Quit),
             SidebarAction::ShowInMiniplayer(id) => self.set_miniplayer_camera(id),
@@ -1116,10 +1159,16 @@ impl SimpleRtspViewerApp {
     /// camera or the grid of `Camera_Tile`s (Requirements 2.1, 2.2, 2.3).
     fn draw_content(&mut self, ctx: &egui::Context) {
         // With Mica, the panel is transparent so the effect shows around and
-        // between the tiles.
+        // between the tiles. In full screen it is black, and an enlarged camera
+        // gets all of it.
+        let (fill, margin) = match (self.window.full_screen, self.enlarged.is_some()) {
+            (true, true) => (egui::Color32::BLACK, 0.0),
+            (true, false) => (egui::Color32::BLACK, GAP),
+            (false, _) => (self.panel_fill(), GAP),
+        };
         let panel = egui::Frame::none()
-            .fill(self.panel_fill())
-            .inner_margin(egui::Margin::same(GAP));
+            .fill(fill)
+            .inner_margin(egui::Margin::same(margin));
 
         // With a dialog open, the content is inactive (as in a modal window).
         let interactive = self.dialog.is_none();
@@ -1177,6 +1226,7 @@ impl SimpleRtspViewerApp {
             BlockAction::Enlarge => self.set_enlarged(Some(id)),
             BlockAction::Edit => self.open_edit_dialog(&id),
             BlockAction::ShowInMiniplayer => self.set_miniplayer_camera(id),
+            BlockAction::FullScreen => self.run_command(Command::FullScreen),
             BlockAction::Remove => {
                 let label = self.camera_label(&id);
                 self.dialog = Some(Dialog::ConfirmRemove { id, label });
@@ -1251,6 +1301,9 @@ impl SimpleRtspViewerApp {
                 menu_action = Some(BlockAction::ShowInMiniplayer);
                 ui.close_menu();
             }
+            if self.full_screen_item(ui) {
+                menu_action = Some(BlockAction::FullScreen);
+            }
             ui.separator();
             if ui.button("Remove…").clicked() {
                 menu_action = Some(BlockAction::Remove);
@@ -1274,6 +1327,23 @@ impl SimpleRtspViewerApp {
         }
 
         (BlockAction::None, is_dragged)
+    }
+
+    /// The context menu item that enters or leaves the full screen. Returns
+    /// whether it was clicked, closing the menu.
+    fn full_screen_item(&self, ui: &mut egui::Ui) -> bool {
+        let label = if self.window.full_screen {
+            "Leave full screen"
+        } else {
+            "Full screen"
+        };
+        let clicked = ui
+            .add(egui::Button::new(label).shortcut_text("F11"))
+            .clicked();
+        if clicked {
+            ui.close_menu();
+        }
+        clicked
     }
 
     /// Small preview of the tile being dragged, following the pointer.
@@ -1358,7 +1428,22 @@ impl SimpleRtspViewerApp {
 
         widgets::paint_focus(ui, &self.look.palette, &response, rect, TILE_ROUNDING);
 
-        let back = response.double_clicked() || clicked_by_key(&response);
+        let mut back = response.double_clicked() || clicked_by_key(&response);
+        let mut full_screen = false;
+        response.context_menu(|ui| {
+            ui.set_min_width(160.0);
+            if ui
+                .add(egui::Button::new("Back to grid").shortcut_text("Esc"))
+                .clicked()
+            {
+                back = true;
+                ui.close_menu();
+            }
+            full_screen = self.full_screen_item(ui);
+        });
+        if full_screen {
+            self.run_command(Command::FullScreen);
+        }
 
         // With a dialog open the area is inactive and Esc belongs to the
         // dialog.
@@ -1416,17 +1501,20 @@ impl SimpleRtspViewerApp {
 
         let icon_space = if self.look.icons { 22.0 } else { 0.0 };
         let painter = ui.painter().with_clip_rect(rect);
-        let wordings: &[&str] = if self.cameras.len() > 1 {
-            &[
+        let wordings: &[&str] = match (self.window.full_screen, self.cameras.len() > 1) {
+            (true, _) => &[
+                "Esc to go back to the grid, F11 to leave the full screen",
+                "Esc to go back",
+            ],
+            (false, true) => &[
                 "Double-click or Esc to go back, ← → for the other cameras",
                 "Double-click or Esc to go back to the grid",
                 "Esc to go back",
-            ]
-        } else {
-            &[
+            ],
+            (false, false) => &[
                 "Double-click or Esc to go back to the grid",
                 "Esc to go back",
-            ]
+            ],
         };
         let max_width = rect.width() - 24.0 - 24.0 - icon_space;
         let label = wordings.iter().find_map(|wording| {
@@ -1772,6 +1860,7 @@ impl SimpleRtspViewerApp {
                 self.refresh_streams();
                 self.show_notice(NoticeKind::Success, "Reconnecting all cameras.");
             }
+            Command::FullScreen => self.toggle_full_screen(),
             Command::Quit => self.window.pending.push_back(Request::Quit),
         }
     }
@@ -2219,6 +2308,18 @@ impl SimpleRtspViewerApp {
             return;
         };
 
+        if target != Mode::Full && self.window.full_screen {
+            // Leaves the full screen first, unseen: the window gets its own size
+            // and title bar back at the end of this frame, and the request goes
+            // on in the next one.
+            if let Some(window) = window {
+                window.set_cloaked(true);
+            }
+            self.window.full_screen = false;
+            self.window.pending.push_front(request);
+            return;
+        }
+
         if target == Mode::Hidden {
             // The streams close before the window hides: eframe runs no frame
             // while it is hidden.
@@ -2447,6 +2548,8 @@ impl SimpleRtspViewerApp {
     /// from `update` (which also follows the system theme) so the layout tests
     /// can run it without a window.
     ///
+    /// In full screen only the content is drawn, with the dialogs and toasts.
+    ///
     /// Order matters: the panels take their space from the window in the order
     /// they are drawn (the sidebar first, then the notice bar, then what is
     /// left for the content), and the dialog and the toast are drawn last, over
@@ -2459,14 +2562,17 @@ impl SimpleRtspViewerApp {
             return received_update;
         }
         self.handle_shortcuts(ctx);
-        self.draw_sidebar(ctx);
-        self.draw_notice_bar(ctx);
+        if !self.window.full_screen {
+            self.draw_sidebar(ctx);
+            self.draw_notice_bar(ctx);
+        }
         self.draw_content(ctx);
         // After the content, which sees the open dialog and stays inactive in
         // this frame even if the dialog closes now (e.g. Esc belongs only to the
         // dialog).
         self.draw_dialog(ctx);
         self.draw_toast(ctx);
+        self.apply_full_screen(ctx);
         received_update
     }
 
@@ -2692,6 +2798,11 @@ mod tests {
         commands
     }
 
+    /// Names of the components drawn in the last frame.
+    fn drawn(app: &SimpleRtspViewerApp) -> HashSet<String> {
+        app.probe.take().into_iter().map(|(name, _)| name).collect()
+    }
+
     fn three_cameras() -> Vec<store::StoredCamera> {
         ["a", "b", "c"]
             .map(|id| stored(id, &format!("/main-{id}"), None))
@@ -2751,6 +2862,61 @@ mod tests {
             assert!(reached, "Tab never reaches a camera");
             press(app, &ctx, &[Enter]);
             assert!(app.enlarged.is_some());
+        });
+    }
+
+    #[test]
+    fn full_screen_shows_only_the_video_and_esc_leaves_it_last() {
+        use egui::Key::{Escape, Num1, F11};
+        let full_screen = |commands: &[egui::ViewportCommand]| {
+            commands.iter().find_map(|command| match command {
+                egui::ViewportCommand::Fullscreen(on) => Some(*on),
+                _ => None,
+            })
+        };
+        with_app(three_cameras(), |app| {
+            let ctx = drawable(app);
+            press(app, &ctx, &[]);
+            assert!(drawn(app).contains("container:sidebar"));
+
+            assert_eq!(full_screen(&press(app, &ctx, &[F11])), Some(true));
+            app.probe.take();
+            press(app, &ctx, &[Num1]);
+            assert_eq!(app.enlarged_index(), Some(0));
+            // The enlarged camera gets the whole screen.
+            app.probe.take();
+            press(app, &ctx, &[]);
+            let rects = app.probe.take();
+            assert!(rects.iter().all(|(name, _)| !name.contains("sidebar")));
+            let tile = rects.iter().rfind(|(name, _)| name == "tile:enlarged");
+            assert_eq!(
+                tile.expect("the camera is drawn").1.size(),
+                egui::vec2(1280.0, 760.0)
+            );
+
+            // Esc: first back to the grid, then out of the full screen.
+            assert_eq!(full_screen(&press(app, &ctx, &[Escape])), None);
+            assert_eq!(app.enlarged_index(), None);
+            assert!(app.window.full_screen);
+            assert_eq!(full_screen(&press(app, &ctx, &[Escape])), Some(false));
+            app.probe.take();
+            press(app, &ctx, &[]);
+            assert!(drawn(app).contains("container:sidebar"));
+        });
+    }
+
+    #[test]
+    fn hiding_the_window_leaves_the_full_screen_first() {
+        with_app(three_cameras(), |app| {
+            let ctx = drawable(app);
+            press(app, &ctx, &[egui::Key::F11]);
+            app.apply_request(&ctx, Request::Hide);
+            assert_eq!(app.window.mode, Mode::Full);
+            assert!(!app.window.full_screen);
+            let request = app.window.pending.pop_front();
+            assert_eq!(request, Some(Request::Hide));
+            app.apply_request(&ctx, Request::Hide);
+            assert_eq!(app.window.mode, Mode::Hidden);
         });
     }
     #[test]
