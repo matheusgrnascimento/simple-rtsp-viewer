@@ -2,10 +2,24 @@
 
 use std::sync::{Arc, Mutex};
 
+/// The requests a fake device got.
+pub type Requests = Arc<Mutex<Vec<String>>>;
+
 /// A fake RTSP device that asks for "Basic" authentication (which would
 /// get it the password in plain text) on every request, and records the
 /// requests it gets. Returns its port and the recorded requests.
-pub fn basic_auth() -> (u16, Arc<Mutex<Vec<String>>>) {
+pub fn basic_auth() -> (u16, Requests) {
+    answering("401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"camera\"")
+}
+
+/// A fake RTSP device without a login that has none of the paths asked for.
+pub fn without_paths() -> (u16, Requests) {
+    answering("404 Not Found")
+}
+
+/// A fake RTSP device that gives every request the same `answer`: the status and,
+/// if any, more headers.
+fn answering(answer: &'static str) -> (u16, Requests) {
     use std::io::{Read, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
@@ -34,9 +48,7 @@ pub fn basic_auth() -> (u16, Arc<Mutex<Vec<String>>>) {
                             .to_owned();
                         recorded.lock().expect("requests").push(request);
                         let reply = format!(
-                            "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n\
-                             WWW-Authenticate: Basic realm=\"camera\"\r\n\
-                             Content-Length: 0\r\n\r\n"
+                            "RTSP/1.0 {answer}\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n"
                         );
                         if stream.write_all(reply.as_bytes()).is_err() {
                             return;

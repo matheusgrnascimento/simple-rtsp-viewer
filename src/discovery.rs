@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::brands::StreamPaths;
 use crate::credentials::Credentials;
 use crate::rtsp_url;
 use crate::streaming::input;
@@ -59,31 +60,32 @@ pub struct FoundDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceState {
     /// Its video opened without a login.
-    Open {
-        main: VideoInfo,
-        /// Substream, if configured and if it opened.
-        sub: Option<VideoInfo>,
-    },
+    Open(FoundVideo),
     /// It asked for a login; it has not been sent one.
     NeedsLogin,
     /// The default login is being tested on it.
     Testing,
     /// Its video opened with the default login.
-    Verified {
-        main: VideoInfo,
-        sub: Option<VideoInfo>,
-    },
+    Verified(FoundVideo),
     /// Not usable: the reason (path not found, login refused...).
     Failed(String),
 }
 
+/// The video of a device and the paths it opened with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundVideo {
+    pub main: VideoInfo,
+    /// Substream, if it opened.
+    pub sub: Option<VideoInfo>,
+    /// `sub` is only set when the substream opened.
+    pub paths: StreamPaths,
+}
+
 impl DeviceState {
-    /// The main stream and substream, when the video opened.
-    pub fn video(&self) -> Option<(&VideoInfo, Option<&VideoInfo>)> {
+    /// The video, when it opened.
+    pub fn video(&self) -> Option<&FoundVideo> {
         match self {
-            DeviceState::Open { main, sub } | DeviceState::Verified { main, sub } => {
-                Some((main, sub.as_ref()))
-            }
+            DeviceState::Open(video) | DeviceState::Verified(video) => Some(video),
             _ => None,
         }
     }
@@ -94,6 +96,10 @@ impl DeviceState {
 enum ProbeError {
     /// The device asked for a login, or refused the one sent.
     Login,
+    /// The device answered, but has no video on this path: another one may
+    /// work.
+    Path(String),
+    /// Anything else, which another path would not solve.
     Other(String),
 }
 
@@ -101,7 +107,7 @@ impl std::fmt::Display for ProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProbeError::Login => f.write_str("login refused"),
-            ProbeError::Other(reason) => f.write_str(reason),
+            ProbeError::Path(reason) | ProbeError::Other(reason) => f.write_str(reason),
         }
     }
 }
@@ -134,8 +140,8 @@ pub type SharedProgress = Arc<Mutex<ScanProgress>>;
 #[derive(Debug, Clone)]
 pub struct ScanRequest {
     pub port: u16,
-    pub main_path: String,
-    pub sub_path: Option<String>,
+    /// Video paths to try on each device, in this order, until one works.
+    pub paths: Vec<StreamPaths>,
 }
 
 /// Starts the scan in the background (needs an active tokio runtime) and
@@ -184,7 +190,7 @@ fn open_video(url: &str) -> Result<VideoInfo, ProbeError> {
     let stream = input
         .streams()
         .best(ffmpeg_next::media::Type::Video)
-        .ok_or_else(|| ProbeError::Other("no video on this path".to_owned()))?;
+        .ok_or_else(|| ProbeError::Path("no video on this path".to_owned()))?;
     let parameters = stream.parameters();
     if !input::is_allowed_video(parameters.id()) {
         return Err(ProbeError::Other(format!(
@@ -207,11 +213,20 @@ fn open_video(url: &str) -> Result<VideoInfo, ProbeError> {
 
 /// Short message for the most common errors when opening an RTSP path.
 fn describe_error(err: ffmpeg_next::Error) -> ProbeError {
+    use ffmpeg_next::Error;
     match err {
-        ffmpeg_next::Error::HttpUnauthorized | ffmpeg_next::Error::HttpForbidden => {
-            ProbeError::Login
-        }
-        ffmpeg_next::Error::HttpNotFound => ProbeError::Other("path not found".to_owned()),
+        Error::HttpUnauthorized | Error::HttpForbidden => ProbeError::Login,
+        Error::HttpNotFound => ProbeError::Path("path not found".to_owned()),
+        // How other cameras refuse a path they do not have; some just close the
+        // connection.
+        Error::HttpBadRequest
+        | Error::HttpOther4xx
+        | Error::HttpServerError
+        | Error::InvalidData
+        | Error::Eof
+        | Error::Other {
+            errno: ffmpeg_next::error::ECONNRESET,
+        } => ProbeError::Path(err.to_string()),
         other => ProbeError::Other(other.to_string()),
     }
 }
@@ -327,7 +342,11 @@ async fn find_open_ports(
     open
 }
 
-/// Tests the paths of `ip`, with `credentials` or without any login.
+/// Tries the paths of the request on `ip`, with `credentials` or without any
+/// login, until one opens.
+///
+/// It goes on only while the device says it does not have the path. A refused
+/// login ends it: cameras lock the login after a few wrong attempts.
 fn probe_device(
     ip: Ipv4Addr,
     request: &ScanRequest,
@@ -336,20 +355,41 @@ fn probe_device(
     let host = ip.to_string();
     let url = |path: &str| rtsp_url::build(&host, request.port, path, credentials);
 
-    let main = match open_video(&url(&request.main_path)) {
-        Ok(main) => main,
-        Err(ProbeError::Login) if credentials.is_none() => return DeviceState::NeedsLogin,
-        Err(err) => return DeviceState::Failed(err.to_string()),
-    };
-    let sub = request
-        .sub_path
-        .as_ref()
-        .and_then(|sub_path| open_video(&url(sub_path)).ok());
-    if credentials.is_some() {
-        DeviceState::Verified { main, sub }
-    } else {
-        DeviceState::Open { main, sub }
+    let mut refused = "no path to try".to_owned();
+    for paths in &request.paths {
+        let main = match open_video(&url(&paths.main)) {
+            Ok(main) => main,
+            Err(ProbeError::Login) if credentials.is_none() => return DeviceState::NeedsLogin,
+            Err(ProbeError::Path(reason)) => {
+                refused = reason;
+                continue;
+            }
+            Err(err) => return DeviceState::Failed(err.to_string()),
+        };
+        let sub = paths.sub.as_deref().and_then(|sub| {
+            let video = open_video(&url(sub)).ok()?;
+            Some((video, sub.to_owned()))
+        });
+        let (sub, sub_path) = sub.unzip();
+        let video = FoundVideo {
+            main,
+            sub,
+            paths: StreamPaths {
+                main: paths.main.clone(),
+                sub: sub_path,
+            },
+        };
+        return if credentials.is_some() {
+            DeviceState::Verified(video)
+        } else {
+            DeviceState::Open(video)
+        };
     }
+    DeviceState::Failed(if request.paths.len() > 1 {
+        "none of the known video paths worked".to_owned()
+    } else {
+        refused
+    })
 }
 
 /// Tests the default login on the devices at `ips`, which the user chose
@@ -412,6 +452,7 @@ fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brands::{Brand, BRANDS};
 
     #[test]
     fn slash_24_has_254_hosts_without_network_and_broadcast() {
@@ -444,8 +485,7 @@ mod tests {
         let (port, requests) = crate::streaming::test_device::basic_auth();
         let request = ScanRequest {
             port,
-            main_path: "/stream1".to_owned(),
-            sub_path: Some("/stream2".to_owned()),
+            paths: BRANDS.iter().map(Brand::paths).collect(),
         };
         let ip = Ipv4Addr::LOCALHOST;
         let login = Credentials {
@@ -469,9 +509,47 @@ mod tests {
             DeviceState::Failed("login refused".to_owned())
         );
         let all = requests.lock().expect("requests").clone();
-        assert!(all
+        let sent: Vec<&String> = all
             .iter()
-            .any(|r| r.to_ascii_lowercase().contains("authorization: basic")));
+            .filter(|r| r.to_ascii_lowercase().contains("authorization: basic"))
+            .collect();
+        assert!(!sent.is_empty());
+        // A refused login is not tried again with the other brands' paths: the
+        // camera would lock it.
+        assert!(sent.iter().all(|r| r.contains("/stream1")), "{sent:?}");
+    }
+
+    #[test]
+    fn a_missing_path_goes_on_to_the_next_brand() {
+        ffmpeg_next::init().expect("FFmpeg initializes");
+        let (port, requests) = crate::streaming::test_device::without_paths();
+        let request = ScanRequest {
+            port,
+            paths: BRANDS.iter().map(Brand::paths).collect(),
+        };
+        assert_eq!(
+            probe_device(Ipv4Addr::LOCALHOST, &request, None),
+            DeviceState::Failed("none of the known video paths worked".to_owned())
+        );
+        let asked = requests.lock().expect("requests").clone();
+        for brand in &BRANDS {
+            let path = format!("{} RTSP/1.0", brand.main);
+            assert!(
+                asked.iter().any(|request| request.contains(&path)),
+                "{} was not tried",
+                brand.name
+            );
+        }
+
+        // With a single path, the reason is the camera's.
+        let one = ScanRequest {
+            port,
+            paths: vec![BRANDS[0].paths()],
+        };
+        assert_eq!(
+            probe_device(Ipv4Addr::LOCALHOST, &one, None),
+            DeviceState::Failed("path not found".to_owned())
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 mod probe;
 
 mod audio;
+mod brands;
 mod credentials;
 mod dialogs;
 mod discovery;

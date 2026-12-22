@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::brands::{self, Brand, StreamPaths, BRANDS};
 use crate::credentials::Credentials;
 use crate::discovery::{self, DeviceState, ScanRequest, ScanStage, SharedProgress, VideoInfo};
 use crate::import;
@@ -19,6 +20,9 @@ use crate::theme::Palette;
 
 /// Width of the dialog content.
 const DIALOG_WIDTH: f32 = 440.0;
+
+/// Height the list of brands may take when open: all of them, without scrolling.
+const BRAND_LIST_HEIGHT: f32 = 320.0;
 
 /// Height of the buttons that accept or cancel a dialog.
 const FOOTER_HEIGHT: f32 = 32.0;
@@ -60,10 +64,12 @@ pub enum Dialog {
 
 impl Dialog {
     pub fn show(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>) -> DialogAction {
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        // An open list (the brands) gets the keys: Esc closes only it.
+        let list_open = ctx.memory(|memory| memory.any_popup_open());
+        if !list_open && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             return DialogAction::Close;
         }
-        let enter = keys::enter_accepts(ctx);
+        let enter = !list_open && keys::enter_accepts(ctx);
         match self {
             Dialog::Camera(form) => form.show(ctx, env, enter),
             Dialog::SharedLogin(form) => form.show(ctx, env, enter),
@@ -204,9 +210,12 @@ impl CameraForm {
         self.host = url.host;
         self.port = url.port.to_string();
         if url.path.len() > 1 && url.path != rtsp_url::normalize_path(&self.main_path) {
-            self.main_path = url.path;
             // The substream path was the pair of the other main path.
-            self.sub_path.clear();
+            self.sub_path = brands::with_main_path(&url.path)
+                .and_then(|brand| brand.sub)
+                .unwrap_or_default()
+                .to_owned();
+            self.main_path = url.path;
         }
         match url.credentials {
             Some(login) if shared == Some(&login) => self.auth = CameraAuth::Shared,
@@ -217,6 +226,16 @@ impl CameraForm {
             }
             None => {}
         }
+    }
+
+    /// Fills in the paths of `brand`, and its port unless another was typed on
+    /// purpose.
+    fn use_brand(&mut self, brand: &Brand) {
+        if brands::is_usual_port(&self.port) {
+            self.port = brand.port.to_string();
+        }
+        self.main_path = brand.main.to_owned();
+        self.sub_path = brand.sub.unwrap_or_default().to_owned();
     }
 
     fn start_test(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>) {
@@ -275,6 +294,13 @@ impl CameraForm {
 
                     ui.label("Name");
                     text_field(ui, &mut self.name, "Optional, e.g. Garage");
+                    ui.end_row();
+
+                    ui.label("Brand");
+                    let current = brands::with_paths(&typed_paths(&self.main_path, &self.sub_path));
+                    if let BrandChoice::Brand(brand) = brand_list(ui, env, current.into(), false) {
+                        self.use_brand(brand);
+                    }
                     ui.end_row();
 
                     ui.label("Port");
@@ -405,8 +431,8 @@ impl LoginForm {
             secondary_text(
                 ui,
                 env,
-                "Used by cameras with the \"Default login\" option and by the network scan. \
-                 It is kept in the Windows Credential Manager.",
+                "Used by cameras with the \"Default login\" option, and by the network scan on \
+                 the devices you choose to test. It is kept in the Windows Credential Manager.",
             );
             ui.add_space(8.0);
             egui::Grid::new("login_form")
@@ -464,12 +490,14 @@ struct Selection {
 
 pub struct ScanDialog {
     port: String,
+    /// Try the paths of every known brand, not only the ones below.
+    any_brand: bool,
     main_path: String,
     sub_path: String,
     /// Scan in progress or finished.
     progress: Option<SharedProgress>,
     /// Parameters of the scan in progress or finished.
-    scanned_with: Option<ScanSettings>,
+    scanned_with: Option<ScanRequest>,
     selection: BTreeMap<Ipv4Addr, Selection>,
     error: Option<String>,
 }
@@ -478,6 +506,7 @@ impl ScanDialog {
     pub fn new(defaults: &ScanSettings) -> Self {
         Self {
             port: defaults.port.to_string(),
+            any_brand: true,
             main_path: defaults.main_path.clone(),
             sub_path: defaults.sub_path.clone(),
             progress: None,
@@ -487,7 +516,9 @@ impl ScanDialog {
         }
     }
 
-    fn settings(&self) -> Result<ScanSettings, String> {
+    /// What to look for, from the fields. With "Any brand", the paths of the
+    /// last cameras added go first: a home usually has cameras of one brand.
+    fn request(&self) -> Result<ScanRequest, String> {
         let port: u16 = self
             .port
             .trim()
@@ -495,25 +526,26 @@ impl ScanDialog {
             .ok()
             .filter(|port| *port > 0)
             .ok_or_else(|| "Invalid port.".to_owned())?;
-        let main_path = rtsp_url::normalize_path(&self.main_path);
-        if main_path.len() <= 1 {
+        let typed = typed_paths(&self.main_path, &self.sub_path);
+        let mut paths = Vec::new();
+        if typed.main.len() > 1 {
+            paths.push(typed);
+        } else if !self.any_brand {
             return Err("Enter the main stream path.".to_owned());
         }
-        let sub_path = self.sub_path.trim();
-        Ok(ScanSettings {
-            port,
-            main_path,
-            sub_path: if sub_path.is_empty() {
-                String::new()
-            } else {
-                rtsp_url::normalize_path(sub_path)
-            },
-        })
+        if self.any_brand {
+            for brand in &BRANDS {
+                if paths.iter().all(|known| known.main != brand.main) {
+                    paths.push(brand.paths());
+                }
+            }
+        }
+        Ok(ScanRequest { port, paths })
     }
 
     fn start(&mut self, ctx: &egui::Context) {
-        let settings = match self.settings() {
-            Ok(settings) => settings,
+        let request = match self.request() {
+            Ok(request) => request,
             Err(err) => {
                 self.error = Some(err);
                 return;
@@ -522,12 +554,51 @@ impl ScanDialog {
         self.error = None;
         self.selection.clear();
 
-        let request = scan_request(&settings);
         let ctx = ctx.clone();
-        self.progress = Some(discovery::start_scan(request, move || {
+        self.progress = Some(discovery::start_scan(request.clone(), move || {
             ctx.request_repaint()
         }));
-        self.scanned_with = Some(settings);
+        self.scanned_with = Some(request);
+    }
+
+    /// The brand and the port, and the paths unless they do not matter.
+    fn show_fields(&mut self, ui: &mut egui::Ui, env: &DialogEnv<'_>) {
+        let known = brands::with_paths(&typed_paths(&self.main_path, &self.sub_path));
+        let current = if self.any_brand {
+            BrandChoice::Any
+        } else {
+            known.into()
+        };
+        ui.horizontal(|ui| {
+            ui.label("Brand");
+            match brand_list(ui, env, current, true) {
+                BrandChoice::Unchanged => {}
+                BrandChoice::Any => self.any_brand = true,
+                BrandChoice::Other => self.any_brand = false,
+                BrandChoice::Brand(brand) => {
+                    self.any_brand = false;
+                    if brands::is_usual_port(&self.port) {
+                        self.port = brand.port.to_string();
+                    }
+                    self.main_path = brand.main.to_owned();
+                    self.sub_path = brand.sub.unwrap_or_default().to_owned();
+                }
+            }
+            ui.label("Port");
+            ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(52.0));
+        });
+        if !self.any_brand {
+            // Not a grid: its columns start narrow and cut the paths.
+            ui.horizontal(|ui| {
+                for (label, value) in [
+                    ("Main", &mut self.main_path),
+                    ("Substream", &mut self.sub_path),
+                ] {
+                    ui.label(label);
+                    ui.add(egui::TextEdit::singleline(value).desired_width(150.0));
+                }
+            });
+        }
     }
 
     fn show(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>, enter: bool) -> DialogAction {
@@ -547,8 +618,8 @@ impl ScanDialog {
                 ui,
                 env,
                 "Looks for the RTSP port on every address of your local network and tests \
-                 the video paths without a login. Devices that ask for one get the default \
-                 login only when you test them.",
+                 the video paths of the known brands without a login. Devices that ask for \
+                 one get the default login only when you test them.",
             );
             if env.shared.is_none() {
                 ui.add_space(4.0);
@@ -560,19 +631,7 @@ impl ScanDialog {
             }
             ui.add_space(8.0);
 
-            ui.add_enabled_ui(!running, |ui| {
-                // Not a grid: its columns start narrow and cut the paths.
-                ui.horizontal(|ui| {
-                    for (label, value, width) in [
-                        ("Port", &mut self.port, 52.0),
-                        ("Main", &mut self.main_path, 120.0),
-                        ("Substream", &mut self.sub_path, 120.0),
-                    ] {
-                        ui.label(label);
-                        ui.add(egui::TextEdit::singleline(value).desired_width(width));
-                    }
-                });
-            });
+            ui.add_enabled_ui(!running, |ui| self.show_fields(ui, env));
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
@@ -617,7 +676,14 @@ impl ScanDialog {
                 return DialogAction::Close;
             }
             if footer.accept || (enter && can_add) {
-                if let Some(scan) = self.scanned_with.clone() {
+                // The next camera is probably like these: its form and the next
+                // scan start with the same paths.
+                if let Some(first) = to_add.first() {
+                    let scan = ScanSettings {
+                        port: first.port,
+                        main_path: first.main_path.clone(),
+                        sub_path: first.sub_path.clone().unwrap_or_default(),
+                    };
                     return DialogAction::AddCameras {
                         cameras: to_add,
                         scan,
@@ -694,7 +760,7 @@ impl ScanDialog {
                     }
 
                     match &device.state {
-                        DeviceState::Open { main, sub } | DeviceState::Verified { main, sub } => {
+                        DeviceState::Open(video) | DeviceState::Verified(video) => {
                             let entry =
                                 self.selection
                                     .entry(device.ip)
@@ -708,16 +774,17 @@ impl ScanDialog {
                                     egui::TextEdit::singleline(&mut entry.name)
                                         .desired_width(140.0),
                                 );
-                                let sub = sub
+                                let sub = video
+                                    .sub
                                     .as_ref()
                                     .map(|sub| format!(" · substream {}×{}", sub.width, sub.height))
                                     .unwrap_or_else(|| " · no substream".to_owned());
-                                let open = if matches!(device.state, DeviceState::Open { .. }) {
+                                let open = if matches!(device.state, DeviceState::Open(_)) {
                                     " · no login"
                                 } else {
                                     ""
                                 };
-                                ui.label(format!("{ip} · {main}{sub}{open}"));
+                                ui.label(format!("{ip} · {}{sub}{open}", video.main));
                             });
                         }
                         DeviceState::NeedsLogin => {
@@ -752,7 +819,7 @@ impl ScanDialog {
                 }
             });
 
-        if let (Some(ips), Some(shared), Some(settings), Some(shared_progress)) = (
+        if let (Some(ips), Some(shared), Some(request), Some(shared_progress)) = (
             to_test,
             env.shared,
             self.scanned_with.as_ref(),
@@ -762,7 +829,7 @@ impl ScanDialog {
             discovery::test_login(
                 shared_progress,
                 ips,
-                scan_request(settings),
+                request.clone(),
                 shared.clone(),
                 move || ctx.request_repaint(),
             );
@@ -778,19 +845,17 @@ impl ScanDialog {
             .found
             .iter()
             .filter_map(|device| {
-                let (_, sub) = device.state.video()?;
+                let paths = &device.state.video()?.paths;
                 let selection = self.selection.get(&device.ip)?;
                 selection.checked.then(|| StoredCamera {
                     id: store::new_camera_id(),
                     name: Some(selection.name.trim().to_owned()).filter(|name| !name.is_empty()),
                     host: device.ip.to_string(),
                     port: scan.port,
-                    main_path: scan.main_path.clone(),
-                    sub_path: sub
-                        .map(|_| scan.sub_path.clone())
-                        .filter(|path| !path.is_empty()),
+                    main_path: paths.main.clone(),
+                    sub_path: paths.sub.clone(),
                     // A camera that opened without a login is never sent one.
-                    auth: if matches!(device.state, DeviceState::Open { .. }) {
+                    auth: if matches!(device.state, DeviceState::Open(_)) {
                         CameraAuth::None
                     } else {
                         CameraAuth::Shared
@@ -801,19 +866,10 @@ impl ScanDialog {
     }
 }
 
-/// What a scan with `settings` looks for.
-fn scan_request(settings: &ScanSettings) -> ScanRequest {
-    ScanRequest {
-        port: settings.port,
-        main_path: settings.main_path.clone(),
-        sub_path: Some(settings.sub_path.clone()).filter(|path| !path.is_empty()),
-    }
-}
-
 fn show_scan_progress(
     ui: &mut egui::Ui,
     progress: &discovery::ScanProgress,
-    scan: Option<&ScanSettings>,
+    scan: Option<&ScanRequest>,
 ) {
     let port = scan.map_or(rtsp_url::DEFAULT_PORT, |scan| scan.port);
     let fraction = if progress.total == 0 {
@@ -902,6 +958,81 @@ fn inner_action(response: Option<egui::InnerResponse<Option<DialogAction>>>) -> 
     response
         .and_then(|response| response.inner)
         .unwrap_or(DialogAction::None)
+}
+
+/// Paths typed in two fields, ready to use: the substream is optional.
+fn typed_paths(main: &str, sub: &str) -> StreamPaths {
+    StreamPaths {
+        main: rtsp_url::normalize_path(main),
+        sub: Some(sub.trim())
+            .filter(|sub| !sub.is_empty())
+            .map(rtsp_url::normalize_path),
+    }
+}
+
+/// What a list of brands shows or what was picked in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrandChoice {
+    /// Nothing was picked in this frame.
+    Unchanged,
+    /// Every known brand.
+    Any,
+    /// Paths that are not of a known brand.
+    Other,
+    Brand(&'static Brand),
+}
+
+impl From<Option<&'static Brand>> for BrandChoice {
+    fn from(brand: Option<&'static Brand>) -> Self {
+        brand.map_or(BrandChoice::Other, BrandChoice::Brand)
+    }
+}
+
+impl BrandChoice {
+    fn label(self) -> &'static str {
+        match self {
+            BrandChoice::Any => "Any brand",
+            BrandChoice::Brand(brand) => brand.name,
+            BrandChoice::Other | BrandChoice::Unchanged => "Other",
+        }
+    }
+}
+
+/// Drop-down list of the known brands, showing `current`. With `for_scan` it
+/// also offers every brand at once and typing the paths of another one; in the
+/// form of a camera, "Other" only shows that the paths were typed.
+fn brand_list(
+    ui: &mut egui::Ui,
+    env: &DialogEnv<'_>,
+    current: BrandChoice,
+    for_scan: bool,
+) -> BrandChoice {
+    let known = BRANDS.iter().map(BrandChoice::Brand);
+    let mut choices: Vec<BrandChoice> = known.collect();
+    if for_scan {
+        choices.insert(0, BrandChoice::Any);
+        choices.push(BrandChoice::Other);
+    }
+    let mut picked = BrandChoice::Unchanged;
+    let list = egui::ComboBox::from_id_source("brand")
+        .selected_text(current.label())
+        .width(210.0)
+        .height(BRAND_LIST_HEIGHT)
+        .show_ui(ui, |ui| {
+            for choice in choices {
+                let item = ui.selectable_label(choice == current, choice.label());
+                probe!(
+                    env.probe,
+                    format!("dialog:brand:{}", choice.label()),
+                    item.rect
+                );
+                if item.clicked() {
+                    picked = choice;
+                }
+            }
+        });
+    probe!(env.probe, "dialog:brand", list.response.rect);
+    picked
 }
 
 fn text_field(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
@@ -1190,11 +1321,121 @@ mod tests {
         assert_eq!(form.host, "192.0.2.7");
         assert_eq!(form.port, "8554");
         assert_eq!(form.main_path, "/Streaming/Channels/101");
-        // The default substream belongs to other cameras.
-        assert_eq!(form.sub_path, "");
+        // The substream is the pair of this path in the same brand.
+        assert_eq!(form.sub_path, "/Streaming/Channels/102");
         assert_eq!(form.auth, CameraAuth::Own);
         assert_eq!(form.own_username, "admin");
         assert_eq!(form.own_password, "secret");
+    }
+
+    /// The two halves of a click at `pos`, one per frame.
+    fn click(
+        ctx: &egui::Context,
+        dialog: &mut Dialog,
+        probe: &Probe,
+        pos: egui::Pos2,
+    ) -> DialogAction {
+        let mut action = DialogAction::None;
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = vec![egui::Event::PointerMoved(pos), button];
+            action = frame(ctx, dialog, None, probe, events);
+        }
+        action
+    }
+
+    #[test]
+    fn picking_a_brand_fills_the_paths_and_the_port() {
+        let ctx = egui::Context::default();
+        let probe = Probe::default();
+        let mut dialog = Dialog::Camera(form());
+        open(&ctx, &mut dialog, &probe);
+        let rects = probe.take();
+        let rect = |name: &str| {
+            let found = rects.iter().find(|(known, _)| known == name);
+            found.map(|(_, rect)| *rect)
+        };
+        let list = rect("dialog:brand").expect("the list of brands");
+        click(&ctx, &mut dialog, &probe, list.center());
+        assert!(ctx.memory(|memory| memory.any_popup_open()));
+
+        // Esc closes the list and not the dialog; another one, the dialog.
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let esc = vec![press(egui::Key::Escape)];
+        let action = frame(&ctx, &mut dialog, None, &probe, esc.clone());
+        assert!(matches!(action, DialogAction::None));
+        frame(&ctx, &mut dialog, None, &probe, vec![]);
+        assert!(!ctx.memory(|memory| memory.any_popup_open()));
+        let action = frame(&ctx, &mut dialog, None, &probe, esc);
+        assert!(matches!(action, DialogAction::Close));
+
+        // The first brand is the one of the form: pick the second.
+        frame(&ctx, &mut dialog, None, &probe, vec![]);
+        click(&ctx, &mut dialog, &probe, list.center());
+        probe.take();
+        frame(&ctx, &mut dialog, None, &probe, vec![]);
+        let name = format!("dialog:brand:{}", BRANDS[1].name);
+        let second = probe
+            .take()
+            .into_iter()
+            .find(|(known, _)| *known == name)
+            .expect("the second brand")
+            .1;
+        click(&ctx, &mut dialog, &probe, second.center());
+        let form = camera_form(&dialog);
+        assert_eq!(form.main_path, BRANDS[1].main);
+        assert_eq!(Some(form.sub_path.as_str()), BRANDS[1].sub);
+    }
+
+    #[test]
+    fn a_brand_keeps_a_port_typed_on_purpose() {
+        let foscam = BRANDS.iter().find(|brand| brand.port == 88);
+        let foscam = foscam.expect("a brand with a port of its own");
+        let mut form = form();
+        form.use_brand(foscam);
+        assert_eq!(form.port, "88");
+        form.port = "8554".to_owned();
+        form.use_brand(&BRANDS[0]);
+        assert_eq!(form.port, "8554");
+        form.use_brand(foscam);
+        assert_eq!(form.port, "8554");
+        assert_eq!(form.main_path, foscam.main);
+    }
+
+    #[test]
+    fn a_scan_tries_the_paths_of_the_last_cameras_first() {
+        let defaults = ScanSettings {
+            port: 554,
+            main_path: "/Streaming/Channels/101".to_owned(),
+            sub_path: String::new(),
+        };
+        let mut dialog = ScanDialog::new(&defaults);
+        let any = dialog.request().expect("a valid request");
+        assert_eq!(any.paths.len(), BRANDS.len(), "no path is tried twice");
+        assert_eq!(any.paths[0].main, "/Streaming/Channels/101");
+        assert_eq!(any.paths[0].sub, None);
+
+        // One brand, or the paths typed, are the only ones tried.
+        dialog.any_brand = false;
+        dialog.main_path = "live".to_owned();
+        let one = dialog.request().expect("a valid request");
+        assert_eq!(one.paths.len(), 1);
+        assert_eq!(one.paths[0].main, "/live");
+        dialog.main_path.clear();
+        assert!(dialog.request().is_err());
+        dialog.port = "0".to_owned();
+        assert!(dialog.request().is_err());
     }
 
     #[test]
