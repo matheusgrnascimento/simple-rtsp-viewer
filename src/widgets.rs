@@ -455,11 +455,14 @@ pub fn divider(ui: &mut Ui, skin: &Skin<'_>) {
     ui.add_space(8.0);
 }
 
-/// Color of a camera's status dot.
+/// Color of a camera's status dot: green with video, amber while the app is
+/// connecting by itself, red when it stopped or the user has to fix something.
 pub fn status_color(connection: Connection) -> Color32 {
     match connection.status {
         ConnectionStatus::Connected => theme::SUCCESS,
+        _ if connection.needs_user() => theme::CRITICAL,
         ConnectionStatus::Reconnecting => theme::CAUTION,
+        ConnectionStatus::Disconnected if connection.is_connecting() => theme::CAUTION,
         ConnectionStatus::Disconnected => theme::CRITICAL,
     }
 }
@@ -567,4 +570,34 @@ pub fn paragraph(ui: &mut Ui, skin: &Skin<'_>, text: &str) {
         )
         .wrap(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::StreamFailure;
+
+    #[test]
+    fn the_status_dot_agrees_with_what_the_tile_says() {
+        let connection = |status, failure, has_video| Connection {
+            status,
+            failure,
+            has_video,
+        };
+        let color =
+            |status, failure, has_video| status_color(connection(status, failure, has_video));
+        use ConnectionStatus::*;
+        // Starting up is not a failure.
+        assert_eq!(color(Disconnected, None, false), theme::CAUTION);
+        assert_eq!(connection(Disconnected, None, false).label(), "Connecting…");
+        assert_eq!(color(Disconnected, None, true), theme::CRITICAL);
+        assert_eq!(color(Connected, None, true), theme::SUCCESS);
+        // The app keeps trying by itself, or the user has to act.
+        let unreachable = Some(StreamFailure::Unreachable);
+        assert_eq!(color(Reconnecting, unreachable, true), theme::CAUTION);
+        let login = Some(StreamFailure::Login);
+        assert_eq!(color(Reconnecting, login, false), theme::CRITICAL);
+        // An old reason does not count once the video is back.
+        assert_eq!(color(Connected, login, true), theme::SUCCESS);
+    }
 }

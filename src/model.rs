@@ -98,6 +98,12 @@ impl Connection {
         self.status == ConnectionStatus::Disconnected && !self.has_video
     }
 
+    /// The camera stays without video until the user fixes something.
+    pub fn needs_user(self) -> bool {
+        self.status == ConnectionStatus::Reconnecting
+            && self.failure.is_some_and(StreamFailure::needs_user)
+    }
+
     /// Short text for the status and, while reconnecting, what is wrong.
     pub fn label(self) -> &'static str {
         match self.status {
