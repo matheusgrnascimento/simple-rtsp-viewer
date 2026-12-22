@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::credentials::Credentials;
 use crate::model::Camera;
 use crate::rtsp_url;
-use crate::window_mode::SavedWindow;
+use crate::window_mode::{PixelRect, SavedWindow};
 
 /// App folder inside `%APPDATA%`.
 const APP_FOLDER: &str = "Simple RTSP Viewer";
@@ -98,6 +98,8 @@ pub struct Preferences {
     pub sidebar_collapsed: bool,
     /// Size and position of the window; unset until it was shown once.
     pub window: Option<SavedWindow>,
+    /// Where the user left the miniplayer; unset while they never moved it.
+    pub miniplayer: Option<PixelRect>,
 }
 
 impl Default for Preferences {
@@ -107,6 +109,7 @@ impl Default for Preferences {
             muted: false,
             sidebar_collapsed: false,
             window: None,
+            miniplayer: None,
         }
     }
 }
@@ -445,13 +448,19 @@ mod tests {
                 muted: true,
                 sidebar_collapsed: true,
                 window: Some(SavedWindow {
-                    rect: crate::window_mode::PixelRect {
+                    rect: PixelRect {
                         left: -1900,
                         top: 10,
                         right: -600,
                         bottom: 800,
                     },
                     maximized: true,
+                }),
+                miniplayer: Some(PixelRect {
+                    left: 10,
+                    top: -500,
+                    right: 394,
+                    bottom: -248,
                 }),
             },
             ..StoreData::default()

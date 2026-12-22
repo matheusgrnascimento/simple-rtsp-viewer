@@ -34,7 +34,7 @@ use crate::store::{self, CameraLibrary, LibraryWriter, Preferences};
 use crate::streaming::{PictureRequests, StreamChannels, StreamManagerHandle};
 use crate::theme;
 use crate::widgets;
-use crate::window_mode::{self, Mode, Request, SavedWindow, Step};
+use crate::window_mode::{self, Mode, PixelRect, Request, SavedWindow, Step};
 use crate::zoom::{self, Zoom};
 
 /// How long a toast (the short confirmation popup) stays on screen, counting
@@ -459,6 +459,9 @@ struct WindowState {
     full_placement: Option<Placement>,
     /// Where the window was just put, to check in the next step.
     placed: Option<Placement>,
+    /// Where the miniplayer was put when it opened, to know if the user moved
+    /// it since.
+    mini_placed: Option<PixelRect>,
     /// Only the video, on the whole screen, without the sidebar or the title
     /// bar.
     full_screen: bool,
@@ -480,6 +483,7 @@ impl WindowState {
             pending: VecDeque::new(),
             full_placement: None,
             placed: None,
+            mini_placed: None,
             full_screen: false,
             full_screen_applied: false,
             shell: None,
@@ -2380,7 +2384,7 @@ impl SimpleRtspViewerApp {
         }
     }
 
-    /// Saves the volume, the sidebar and the window, if any changed.
+    /// Saves the volume, the sidebar and the windows, if any changed.
     fn save_preferences(&mut self) {
         let saved = &self.library.data.preferences;
         let current = Preferences {
@@ -2388,6 +2392,7 @@ impl SimpleRtspViewerApp {
             muted: self.audio.muted,
             sidebar_collapsed: self.sidebar_collapsed,
             window: self.window_to_remember().or(saved.window),
+            miniplayer: self.miniplayer_to_remember().or(saved.miniplayer),
         };
         if current != *saved {
             self.library.data.preferences = current;
@@ -2408,6 +2413,21 @@ impl SimpleRtspViewerApp {
             return None;
         }
         window.handle()?.placement()?.to_saved()
+    }
+
+    /// Where the user left the miniplayer, while it is open and once they moved
+    /// it: until then it keeps opening in the corner, on the screen in use.
+    fn miniplayer_to_remember(&self) -> Option<PixelRect> {
+        let window = &self.window;
+        let settled =
+            window.mode == Mode::Mini && window.layout == Mode::Mini && window.transition.is_none();
+        if !settled {
+            return None;
+        }
+        window
+            .handle()?
+            .rect()
+            .filter(|rect| Some(*rect) != window.mini_placed)
     }
 
     /// Runs once per frame, before drawing: turns the close button into
@@ -2446,20 +2466,19 @@ impl SimpleRtspViewerApp {
             return;
         };
 
-        if target != Mode::Full {
-            if self.window.full_screen {
-                // Leaves the full screen first, unseen: the window gets its own
-                // size and title bar back at the end of this frame, and the
-                // request goes on in the next one.
-                if let Some(window) = window {
-                    window.set_cloaked(true);
-                }
-                self.window.full_screen = false;
-                self.window.pending.push_front(request);
-                return;
+        if target != Mode::Full && self.window.full_screen {
+            // Leaves the full screen first, unseen: the window gets its own size
+            // and title bar back at the end of this frame, and the request goes
+            // on in the next one.
+            if let Some(window) = window {
+                window.set_cloaked(true);
             }
-            self.save_preferences();
+            self.window.full_screen = false;
+            self.window.pending.push_front(request);
+            return;
         }
+        // Where the window is now, before it changes.
+        self.save_preferences();
 
         if target == Mode::Hidden {
             // The streams close before the window hides: eframe runs no frame
@@ -2521,8 +2540,9 @@ impl SimpleRtspViewerApp {
             Step::Place => {
                 match self.window.mode {
                     Mode::Mini => {
-                        if let Some((area, scale)) = shell::work_area_under_pointer() {
-                            window.set_rect(window_mode::mini_window_rect(area, scale));
+                        self.window.mini_placed = self.miniplayer_rect();
+                        if let Some(rect) = self.window.mini_placed {
+                            window.set_rect(rect);
                         }
                     }
                     Mode::Full => {
@@ -2544,11 +2564,35 @@ impl SimpleRtspViewerApp {
                         window.set_placement(&placed);
                     }
                 }
+                if self.window.mode == Mode::Mini {
+                    if let Some(placed) = self.window.mini_placed {
+                        if window.rect() != Some(placed) {
+                            window.set_rect(placed);
+                        }
+                    }
+                    // Where it really is, whatever Windows made of the size.
+                    self.window.mini_placed = window.rect();
+                }
                 window.set_cloaked(false);
                 window.focus();
             }
         }
         self.window.transition = step.next();
+    }
+
+    /// Where the miniplayer opens: where the user left it, if that is still on a
+    /// screen, or the corner of the screen where the icon was clicked.
+    fn miniplayer_rect(&self) -> Option<PixelRect> {
+        let left_at = self.library.data.preferences.miniplayer;
+        left_at
+            .and_then(|last| {
+                let (area, scale) = shell::work_area_at(last)?;
+                Some(window_mode::mini_window_rect_at(last, area, scale))
+            })
+            .or_else(|| {
+                let (area, scale) = shell::work_area_under_pointer()?;
+                Some(window_mode::mini_window_rect(area, scale))
+            })
     }
 
     /// Switches the mode, opening and closing streams and sound to match.

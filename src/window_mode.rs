@@ -123,6 +123,29 @@ pub fn mini_window_rect(work_area: PixelRect, scale: f32) -> PixelRect {
     }
 }
 
+/// Where the miniplayer goes when the user left it at `last`: the same place,
+/// at the size for the `scale` of the screen it is on, moved inside that
+/// screen's `work_area` if it would not fit in it.
+pub fn mini_window_rect_at(last: PixelRect, work_area: PixelRect, scale: f32) -> PixelRect {
+    let corner = mini_window_rect(work_area, scale);
+    let (width, height) = (corner.right - corner.left, corner.bottom - corner.top);
+    // Never `clamp`: it panics when the area is smaller than the window.
+    let left = last
+        .left
+        .min(work_area.right.saturating_sub(width))
+        .max(work_area.left);
+    let top = last
+        .top
+        .min(work_area.bottom.saturating_sub(height))
+        .max(work_area.top);
+    PixelRect {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    }
+}
+
 /// Steps of a change of mode, one per frame. The window is cloaked (invisible
 /// to the user but still painted) during the change, so the user never sees it
 /// half-way, with the old size or the old title bar.
@@ -247,6 +270,61 @@ mod tests {
         let rect = mini_window_rect(work, 1.0);
         assert!(rect.left >= work.left && rect.top >= work.top);
         assert!(rect.right <= work.right && rect.bottom <= work.bottom);
+    }
+
+    #[test]
+    fn the_miniplayer_opens_where_it_was_left() {
+        let work = PixelRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let left_at = |left, top| PixelRect {
+            left,
+            top,
+            right: left + 384,
+            bottom: top + 252,
+        };
+        assert_eq!(
+            mini_window_rect_at(left_at(40, 60), work, 1.0),
+            left_at(40, 60)
+        );
+        // The same place on a screen that now has another scale.
+        let scaled = mini_window_rect_at(left_at(40, 60), work, 1.5);
+        assert_eq!((scaled.left, scaled.top), (40, 60));
+        assert_eq!(scaled.right - scaled.left, 576);
+        // Half out of the screen: moved back in.
+        let inside = mini_window_rect_at(left_at(1800, 1000), work, 1.0);
+        assert_eq!((inside.right, inside.bottom), (1920, 1032));
+        assert_eq!(
+            mini_window_rect_at(left_at(-300, -200), work, 1.0),
+            left_at(0, 0)
+        );
+    }
+
+    proptest::proptest! {
+        // Any saved position, even from a damaged file, gives a window inside
+        // the screen.
+        #[test]
+        fn property_the_miniplayer_is_always_on_screen(
+            left in proptest::num::i32::ANY, top in proptest::num::i32::ANY,
+            right in proptest::num::i32::ANY, bottom in proptest::num::i32::ANY,
+            area_left in -5000i32..5000, area_top in -5000i32..5000,
+            width in 100i32..8000, height in 100i32..5000, scale in 1.0f32..4.0,
+        ) {
+            let last = PixelRect { left, top, right, bottom };
+            let work = PixelRect {
+                left: area_left,
+                top: area_top,
+                right: area_left + width,
+                bottom: area_top + height,
+            };
+            let rect = mini_window_rect_at(last, work, scale);
+            proptest::prop_assert!(rect.left >= work.left && rect.right <= work.right);
+            proptest::prop_assert!(rect.top >= work.top && rect.bottom <= work.bottom);
+            proptest::prop_assert!(rect.left < rect.right && rect.top < rect.bottom);
+        }
     }
 
     #[test]

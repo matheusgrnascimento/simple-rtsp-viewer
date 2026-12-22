@@ -24,7 +24,10 @@ use windows_sys::Win32::{
     },
     Graphics::{
         Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK},
-        Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, HMONITOR, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+        },
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
@@ -37,8 +40,8 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
             DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
-            GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed, LoadIconW, LoadImageW,
-            PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+            GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, LoadIconW,
+            LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
             SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
             TranslateMessage, ASFW_ANY, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
             SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
@@ -206,20 +209,9 @@ impl Placement {
     pub fn to_saved(self) -> Option<SavedWindow> {
         #[cfg(windows)]
         {
-            let RECT {
-                left,
-                top,
-                right,
-                bottom,
-            } = self.placement.rcNormalPosition;
             let show = self.placement.showCmd;
             (show != SW_SHOWMINIMIZED as u32).then_some(SavedWindow {
-                rect: PixelRect {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
+                rect: pixel_rect(self.placement.rcNormalPosition),
                 maximized: show == SW_SHOWMAXIMIZED as u32,
             })
         }
@@ -364,6 +356,26 @@ impl Window {
         let _ = placement;
     }
 
+    /// Where the window is on the screen; `None` while it is minimized.
+    pub fn rect(self) -> Option<PixelRect> {
+        #[cfg(windows)]
+        {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            // SAFETY: plain queries on a window handle, one writing into a live
+            // local.
+            let ok =
+                unsafe { IsIconic(self.hwnd()) == 0 && GetWindowRect(self.hwnd(), &mut rect) != 0 };
+            ok.then(|| pixel_rect(rect))
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
     /// Moves and resizes the window to `rect` (physical pixels), restoring it
     /// first if it is maximized.
     pub fn set_rect(self, rect: PixelRect) {
@@ -395,39 +407,66 @@ pub fn work_area_under_pointer() -> Option<(PixelRect, f32)> {
     #[cfg(windows)]
     {
         let mut point = POINT { x: 0, y: 0 };
-        // SAFETY: plain queries writing into live locals; `info` has its size
-        // set, as required.
-        unsafe {
+        // SAFETY: plain queries writing into a live local.
+        let monitor = unsafe {
             GetCursorPos(&mut point);
-            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return None;
-            }
-            let (mut dpi_x, mut dpi_y) = (96, 96);
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 {
-                dpi_x = 96;
-            }
-            let RECT {
-                left,
-                top,
-                right,
-                bottom,
-            } = info.rcWork;
-            Some((
-                PixelRect {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-                dpi_x as f32 / 96.0,
-            ))
-        }
+            MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+        };
+        work_area(monitor)
     }
     #[cfg(not(windows))]
     None
+}
+
+/// Work area and scale of the screen `rect` is on (most of it, if on several);
+/// `None` when it is off every screen, such as one no longer connected.
+pub fn work_area_at(rect: PixelRect) -> Option<(PixelRect, f32)> {
+    #[cfg(windows)]
+    {
+        let rect = RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        // SAFETY: a plain query reading a live local.
+        let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+        (!monitor.is_null()).then(|| work_area(monitor))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = rect;
+        None
+    }
+}
+
+/// Work area and scale of `monitor`.
+#[cfg(windows)]
+fn work_area(monitor: HMONITOR) -> Option<(PixelRect, f32)> {
+    // SAFETY: plain queries writing into live locals; `info` has its size set,
+    // as required.
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let (mut dpi_x, mut dpi_y) = (96, 96);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 {
+            dpi_x = 96;
+        }
+        Some((pixel_rect(info.rcWork), dpi_x as f32 / 96.0))
+    }
+}
+
+#[cfg(windows)]
+fn pixel_rect(rect: RECT) -> PixelRect {
+    PixelRect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
 }
 
 // ---------------------------------------------------------------------------
