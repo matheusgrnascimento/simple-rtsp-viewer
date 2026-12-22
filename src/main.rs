@@ -246,6 +246,10 @@ fn main() -> eframe::Result {
     // Records the log events emitted by the other modules (Requirements 1.4,
     // 3.3, 5.4, 5.7, 8.3).
     logging::init();
+    // Loads the text of FFmpeg's errors, blank in the log and in the connection
+    // test otherwise. Not `ffmpeg_next::init`, which also needs the avdevice
+    // library, and the installers do not ship it.
+    ffmpeg_next::util::error::register_all();
 
     // One app per Windows session: launching it again shows the running one.
     let Some(_instance) = shell::claim_single_instance() else {
