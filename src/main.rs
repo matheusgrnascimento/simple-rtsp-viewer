@@ -11,6 +11,7 @@ mod dialogs;
 mod discovery;
 mod grid;
 mod import;
+mod keys;
 mod layout;
 mod logging;
 mod miniplayer;

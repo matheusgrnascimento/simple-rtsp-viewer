@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::credentials::Credentials;
 use crate::discovery::{self, DeviceState, ScanRequest, ScanStage, SharedProgress, VideoInfo};
 use crate::import;
+use crate::keys;
 use crate::probe::Probe;
 use crate::rtsp_url;
 use crate::store::{self, CameraAuth, ScanSettings, StoredCamera};
@@ -62,10 +63,11 @@ impl Dialog {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             return DialogAction::Close;
         }
+        let enter = keys::enter_accepts(ctx);
         match self {
-            Dialog::Camera(form) => form.show(ctx, env),
-            Dialog::SharedLogin(form) => form.show(ctx, env),
-            Dialog::Scan(scan) => scan.show(ctx, env),
+            Dialog::Camera(form) => form.show(ctx, env, enter),
+            Dialog::SharedLogin(form) => form.show(ctx, env, enter),
+            Dialog::Scan(scan) => scan.show(ctx, env, enter),
             Dialog::ConfirmRemove { id, label } => show_confirm_remove(ctx, env, id, label),
         }
     }
@@ -91,6 +93,8 @@ pub struct CameraForm {
     error: Option<String>,
     /// Result of the "Test connection" button (`None` inside = in progress).
     test: Option<TestResult>,
+    /// The first field still has to get the keyboard focus.
+    focus_first: bool,
 }
 
 impl CameraForm {
@@ -108,6 +112,7 @@ impl CameraForm {
             own_password: String::new(),
             error: None,
             test: None,
+            focus_first: true,
         }
     }
 
@@ -125,6 +130,7 @@ impl CameraForm {
             own_password: own.map(|login| login.password.clone()).unwrap_or_default(),
             error: None,
             test: None,
+            focus_first: true,
         }
     }
 
@@ -216,7 +222,7 @@ impl CameraForm {
         });
     }
 
-    fn show(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>) -> DialogAction {
+    fn show(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>, enter: bool) -> DialogAction {
         let title = if self.editing.is_some() {
             "Edit camera"
         } else {
@@ -228,12 +234,13 @@ impl CameraForm {
                 .num_columns(2)
                 .spacing([12.0, 10.0])
                 .show(ui, |ui| {
-                    ui.label("Name");
-                    text_field(ui, &mut self.name, "E.g. Garage");
+                    ui.label("Address");
+                    let address = text_field(ui, &mut self.host, "IP or name, e.g. 192.168.50.124");
+                    focus_once(&address, &mut self.focus_first);
                     ui.end_row();
 
-                    ui.label("Address");
-                    text_field(ui, &mut self.host, "IP or name, e.g. 192.168.50.124");
+                    ui.label("Name");
+                    text_field(ui, &mut self.name, "Optional, e.g. Garage");
                     ui.end_row();
 
                     ui.label("Port");
@@ -317,7 +324,7 @@ impl CameraForm {
             if footer.cancel.clicked() {
                 return DialogAction::Close;
             }
-            if footer.accept {
+            if footer.accept || enter {
                 match self.validated(env.cameras) {
                     Ok((camera, own)) => return DialogAction::SaveCamera { camera, own },
                     Err(err) => self.error = Some(err),
@@ -338,6 +345,8 @@ pub struct LoginForm {
     password: String,
     show_password: bool,
     error: Option<String>,
+    /// The first field still has to get the keyboard focus.
+    focus_first: bool,
 }
 
 impl LoginForm {
@@ -351,10 +360,11 @@ impl LoginForm {
                 .unwrap_or_default(),
             show_password: false,
             error: None,
+            focus_first: true,
         }
     }
 
-    fn show(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>) -> DialogAction {
+    fn show(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>, enter: bool) -> DialogAction {
         let response = dialog_window("Default camera login").show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
             secondary_text(
@@ -369,7 +379,8 @@ impl LoginForm {
                 .spacing([12.0, 10.0])
                 .show(ui, |ui| {
                     ui.label("Username");
-                    text_field(ui, &mut self.username, "");
+                    let username = text_field(ui, &mut self.username, "");
+                    focus_once(&username, &mut self.focus_first);
                     ui.end_row();
 
                     ui.label("Password");
@@ -390,7 +401,7 @@ impl LoginForm {
             if footer.cancel.clicked() {
                 return DialogAction::Close;
             }
-            if footer.accept {
+            if footer.accept || enter {
                 let login = Credentials {
                     username: self.username.trim().to_owned(),
                     password: self.password.clone(),
@@ -484,7 +495,7 @@ impl ScanDialog {
         self.scanned_with = Some(settings);
     }
 
-    fn show(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>) -> DialogAction {
+    fn show(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>, enter: bool) -> DialogAction {
         let snapshot = self.progress.as_ref().map(|progress| {
             progress
                 .lock()
@@ -535,10 +546,9 @@ impl ScanDialog {
                 } else {
                     "Scan"
                 };
-                if ui
-                    .add_enabled(!running, accent_button(label, env.palette))
-                    .clicked()
-                {
+                // Enter starts the first scan; afterwards it adds the cameras.
+                let scan = ui.add_enabled(!running, accent_button(label, env.palette));
+                if scan.clicked() || (enter && snapshot.is_none()) {
                     self.start(ctx);
                 }
                 if let Some(progress) = &snapshot {
@@ -571,7 +581,7 @@ impl ScanDialog {
             if footer.cancel.clicked() {
                 return DialogAction::Close;
             }
-            if footer.accept {
+            if footer.accept || (enter && can_add) {
                 if let Some(scan) = self.scanned_with.clone() {
                     return DialogAction::AddCameras {
                         cameras: to_add,
@@ -823,6 +833,10 @@ fn show_confirm_remove(
         ui.label(format!("Remove \"{label}\" from the list?"));
         secondary_text(ui, env, "It can be added again later.");
         let footer = footer(ui, env, "Remove", true);
+        // Enter answers with the harmless button until the user picks another.
+        if ui.memory(|memory| memory.focused()).is_none() {
+            footer.cancel.request_focus();
+        }
         if footer.accept {
             DialogAction::RemoveCamera(id.to_owned())
         } else if footer.cancel.clicked() {
@@ -855,12 +869,26 @@ fn inner_action(response: Option<egui::InnerResponse<Option<DialogAction>>>) -> 
         .unwrap_or(DialogAction::None)
 }
 
-fn text_field(ui: &mut egui::Ui, value: &mut String, hint: &str) {
+fn text_field(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
             .desired_width(f32::INFINITY),
-    );
+    )
+}
+
+/// Gives `response` the keyboard focus when the dialog opens. Repeated until
+/// it has it: egui ignores the request in the frame that only measures a new
+/// window.
+fn focus_once(response: &egui::Response, pending: &mut bool) {
+    if !*pending {
+        return;
+    }
+    if response.has_focus() {
+        *pending = false;
+    } else {
+        response.request_focus();
+    }
 }
 
 fn secondary_text(ui: &mut egui::Ui, env: &DialogEnv<'_>, text: &str) {
@@ -1025,6 +1053,13 @@ mod tests {
         }
     }
 
+    fn camera_form(dialog: &Dialog) -> &CameraForm {
+        match dialog {
+            Dialog::Camera(form) => form,
+            _ => panic!("not the camera dialog"),
+        }
+    }
+
     #[test]
     fn dialogs_are_as_tall_as_their_content() {
         let scan = ScanSettings::default();
@@ -1066,5 +1101,43 @@ mod tests {
             );
             assert!((footer.height() - FOOTER_HEIGHT).abs() < 0.5, "{title}");
         }
+    }
+
+    #[test]
+    fn typing_starts_in_the_first_field_and_enter_saves() {
+        let ctx = egui::Context::default();
+        let probe = Probe::default();
+        let mut dialog = Dialog::Camera(CameraForm::new(&ScanSettings::default()));
+        open(&ctx, &mut dialog, &probe);
+
+        // Nothing typed yet: Enter tries to save, and says what is missing.
+        let enter = || vec![keys::press(egui::Key::Enter)];
+        let action = frame(&ctx, &mut dialog, None, &probe, enter());
+        assert!(matches!(action, DialogAction::None));
+        assert!(camera_form(&dialog).error.is_some());
+
+        let mut dialog = Dialog::Camera(CameraForm::new(&ScanSettings::default()));
+        let ctx = egui::Context::default();
+        open(&ctx, &mut dialog, &probe);
+        let typed = vec![egui::Event::Text("192.0.2.7".to_owned())];
+        frame(&ctx, &mut dialog, None, &probe, typed);
+        match frame(&ctx, &mut dialog, None, &probe, enter()) {
+            DialogAction::SaveCamera { camera, .. } => assert_eq!(camera.host, "192.0.2.7"),
+            _ => panic!("Enter did not save"),
+        }
+    }
+
+    #[test]
+    fn enter_never_removes_a_camera_by_itself() {
+        let ctx = egui::Context::default();
+        let probe = Probe::default();
+        let mut dialog = Dialog::ConfirmRemove {
+            id: "a".to_owned(),
+            label: "Garage".to_owned(),
+        };
+        open(&ctx, &mut dialog, &probe);
+        let enter = vec![keys::press(egui::Key::Enter)];
+        let action = frame(&ctx, &mut dialog, None, &probe, enter);
+        assert!(matches!(action, DialogAction::Close));
     }
 }
