@@ -46,6 +46,12 @@ pub const GPU_DECODING_ENV: &str = "RTSP_VIEWER_GPU_DECODE";
 /// s at 15–20 fps) is enough headroom for that.
 const GPU_FIRST_FRAME_PACKET_LIMIT: u32 = 150;
 
+/// Damaged video packets in a row, with no frame in between, before giving up on
+/// the connection. After losing a keyframe the decoder can refuse everything up
+/// to the next one, a few seconds later; past ~7 to 10 s (at 15–20 fps)
+/// something else is wrong.
+const DAMAGED_PACKET_LIMIT: u32 = 150;
+
 /// Resampling filter of the pixel converter. Measured on 2560x1440 frames
 /// (`scaler_benchmark` in `scale.rs`): bilinear keeps only 75% of the fine
 /// detail when halving the size, bicubic 98%, for about 1.5 ms more per frame
@@ -335,6 +341,34 @@ enum StopReason {
     Failure,
 }
 
+/// Decides what to do with the video packets the decoder refuses.
+///
+/// A packet damaged on the way (or by the camera itself) is skipped: the picture
+/// recovers by the next keyframe, while reconnecting takes seconds. Only many in
+/// a row, or an error that is not about the packet's data (the decoder or the
+/// GPU failed), end the connection.
+#[derive(Default)]
+struct DamagedPackets {
+    in_a_row: u32,
+}
+
+impl DamagedPackets {
+    /// The decoder refused a packet with `err`. Returns whether to skip it and
+    /// carry on.
+    fn skip(&mut self, err: ffmpeg_next::Error) -> bool {
+        if err != ffmpeg_next::Error::InvalidData {
+            return false;
+        }
+        self.in_a_row += 1;
+        self.in_a_row <= DAMAGED_PACKET_LIMIT
+    }
+
+    /// The decoder produced a frame.
+    fn frame_decoded(&mut self) {
+        self.in_a_row = 0;
+    }
+}
+
 /// Waits `delay`, returning `true` right away (without waiting the full interval) if
 /// `cancel_token` is cancelled in the meantime. Uses `std::thread::sleep` in small
 /// steps since this function runs inside a `spawn_blocking` thread.
@@ -478,6 +512,8 @@ fn decode_stream(
     let mut downloaded = ffmpeg_next::util::frame::video::Video::empty();
     let mut decoded_any = false;
     let mut packets_without_frame: u32 = 0;
+    let mut damaged_packets = DamagedPackets::default();
+    let mut damage_logged = false;
 
     loop {
         if cancel_token.is_cancelled() {
@@ -529,18 +565,28 @@ fn decode_stream(
         }
 
         if let Err(err) = decoder.send_packet(&packet) {
-            if gpu_attached && !decoded_any {
-                tracing::warn!(rtsp_url = %safe_url, "the GPU refused the video; the next attempts will use the CPU");
-                *use_gpu = false;
+            if damaged_packets.skip(err) {
+                // Once per connection: a poor network can damage many.
+                if !damage_logged {
+                    tracing::warn!(rtsp_url = %safe_url, "damaged video packet skipped");
+                    damage_logged = true;
+                }
+            } else {
+                if gpu_attached && !decoded_any {
+                    tracing::warn!(rtsp_url = %safe_url, "the GPU refused the video; the next attempts will use the CPU");
+                    *use_gpu = false;
+                }
+                tracing::error!(rtsp_url = %safe_url, error = %err, "failed to send a packet to the decoder");
+                return StopReason::Failure;
             }
-            tracing::error!(rtsp_url = %safe_url, error = %err, "failed to send a packet to the decoder");
-            return StopReason::Failure;
         }
 
         while decoder.receive_frame(&mut decoded).is_ok() {
             if cancel_token.is_cancelled() {
                 return StopReason::Cancelled;
             }
+
+            damaged_packets.frame_decoded();
 
             if !decoded_any {
                 decoded_any = true;
@@ -819,6 +865,50 @@ mod tests {
         })
         .await
         .is_ok()
+    }
+
+    /// An H.264 decoder, like the one of a camera stream.
+    fn h264_decoder() -> ffmpeg_next::decoder::Video {
+        ffmpeg_next::init().expect("FFmpeg initializes");
+        let codec = ffmpeg_next::codec::decoder::find(ffmpeg_next::codec::Id::H264)
+            .expect("FFmpeg has the H.264 decoder");
+        ffmpeg_next::codec::context::Context::new_with_codec(codec)
+            .decoder()
+            .video()
+            .expect("the decoder opens")
+    }
+
+    #[test]
+    fn a_damaged_packet_is_an_error_the_connection_survives() {
+        let mut decoder = h264_decoder();
+        // A picture slice (NAL type 1) of a stream whose parameters never
+        // arrived, as after losing the keyframe.
+        let packet = ffmpeg_next::Packet::copy(&[0, 0, 0, 1, 0x41, 0x9a, 0x24, 0x6c, 0x41, 0x4f]);
+        let err = decoder
+            .send_packet(&packet)
+            .expect_err("the decoder refuses the packet");
+        assert!(DamagedPackets::default().skip(err), "{err}");
+    }
+
+    #[test]
+    fn only_too_many_damaged_packets_in_a_row_end_the_connection() {
+        let invalid = ffmpeg_next::Error::InvalidData;
+        let mut damaged = DamagedPackets::default();
+        for _ in 0..DAMAGED_PACKET_LIMIT {
+            assert!(damaged.skip(invalid));
+        }
+        damaged.frame_decoded();
+        for _ in 0..DAMAGED_PACKET_LIMIT {
+            assert!(damaged.skip(invalid), "a decoded frame restarts the count");
+        }
+        assert!(!damaged.skip(invalid));
+    }
+
+    #[test]
+    fn errors_that_are_not_about_the_data_are_never_skipped() {
+        for err in [ffmpeg_next::Error::External, ffmpeg_next::Error::Unknown] {
+            assert!(!DamagedPackets::default().skip(err), "{err}");
+        }
     }
 
     #[test]
