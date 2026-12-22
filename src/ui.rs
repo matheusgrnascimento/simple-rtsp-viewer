@@ -10,8 +10,8 @@
 //! communication with the `Stream_Manager` goes through channels
 //! (`tokio::sync::mpsc`) and the library is written by a thread of its own
 //! (`store::LibraryWriter`). The exceptions are the Windows credential vault,
-//! written right when the user saves a login, the "Import" file picker and the
-//! registry value of "Start with Windows".
+//! written right when the user saves a login, the "Import" and "Export" file
+//! pickers and the registry value of "Start with Windows".
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -224,6 +224,7 @@ enum Command {
     AddCamera,
     Scan,
     Import,
+    Export,
     SharedLogin,
     Refresh,
     FullScreen,
@@ -1187,6 +1188,7 @@ impl SimpleRtspViewerApp {
             SidebarAction::AddCamera => self.run_command(Command::AddCamera),
             SidebarAction::Scan => self.run_command(Command::Scan),
             SidebarAction::Import => self.run_command(Command::Import),
+            SidebarAction::Export => self.run_command(Command::Export),
             SidebarAction::Refresh => self.run_command(Command::Refresh),
             SidebarAction::FullScreen => self.run_command(Command::FullScreen),
             SidebarAction::SharedLogin => self.run_command(Command::SharedLogin),
@@ -1974,6 +1976,7 @@ impl SimpleRtspViewerApp {
                 )));
             }
             Command::Import => self.import_file(),
+            Command::Export => self.export_file(),
             Command::Refresh => {
                 self.refresh_streams();
                 self.show_notice(NoticeKind::Success, "Reconnecting all cameras.");
@@ -2016,6 +2019,7 @@ impl SimpleRtspViewerApp {
                 let merge = store::merge_imported(
                     &mut self.library.data,
                     &outcome.cameras,
+                    &outcome.logins,
                     &mut self.library.shared,
                 );
                 let mut problems = Vec::new();
@@ -2048,8 +2052,17 @@ impl SimpleRtspViewerApp {
                     if outcome.rejected_count > 0 {
                         text.push_str(&format!(", {} invalid entry(ies)", outcome.rejected_count));
                     }
+                    if outcome.truncated {
+                        text.push_str(", the rest did not fit (64 at a time)");
+                    }
                     if merge.shared_defined && !had_shared {
                         text.push_str(". The login from the URLs became the default login");
+                    }
+                    if merge.need_login > 0 {
+                        text.push_str(&format!(
+                            ". {} camera(s) need their own login: enter it in \"Edit…\"",
+                            merge.need_login
+                        ));
                     }
                     text.push('.');
                     self.show_notice(NoticeKind::Success, text);
@@ -3319,6 +3332,34 @@ mod tests {
             app.reports.send(Err("disk full".to_owned()));
             app.show_reports();
             assert_eq!(app.notice.as_ref().expect("a notice").text, "disk full");
+        });
+    }
+
+    #[test]
+    fn exporting_reports_the_file_written_or_the_error() {
+        with_app(three_cameras(), |app| {
+            let wait_for_report = |app: &mut SimpleRtspViewerApp| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while app.toast.is_none() && app.notice.is_none() {
+                    assert!(Instant::now() < deadline, "no report arrived");
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.show_reports();
+                }
+            };
+            let name = format!("export_ui_test_{}.json", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            app.export_to(path.clone());
+            wait_for_report(app);
+            let toast = app.toast.take().expect("a confirmation");
+            assert!(toast.text.starts_with("3 camera(s)"), "{}", toast.text);
+            let written = import::load_import_file(&path).expect("the file can be imported");
+            assert_eq!(written.cameras.len(), 3);
+            let _ = std::fs::remove_file(&path);
+
+            // A folder that does not exist.
+            app.export_to(path.join("missing").join("cameras.json"));
+            wait_for_report(app);
+            assert!(app.notice.is_some() && app.toast.is_none());
         });
     }
 

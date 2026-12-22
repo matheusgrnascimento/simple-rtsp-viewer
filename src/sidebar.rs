@@ -99,6 +99,7 @@ pub enum SidebarAction {
     AddCamera,
     Scan,
     Import,
+    Export,
     Refresh,
     FullScreen,
     SharedLogin,
@@ -363,6 +364,17 @@ fn more_menu(
         probe!(_probe, "sidebar:more:import", import.rect);
         if import.clicked() {
             actions.push(SidebarAction::Import);
+        }
+        let export = ui
+            .add_enabled(
+                !input.cameras.is_empty(),
+                egui::Button::new("Export cameras…"),
+            )
+            .on_hover_text("Saves the list to a file to import later, without the logins")
+            .on_disabled_hover_text("There are no cameras to export");
+        probe!(_probe, "sidebar:more:export", export.rect);
+        if export.clicked() {
+            actions.push(SidebarAction::Export);
         }
         ui.separator();
         let mut on = (input.start_with_windows)();

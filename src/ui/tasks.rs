@@ -1,11 +1,16 @@
 //! Work the user asks for that takes a while (writing a file, encoding a
 //! picture): it runs outside the UI thread and reports back here when done.
 
+use std::path::PathBuf;
+
 use super::*;
 use crate::snapshot::{self, LocalTime};
 
 /// How long to wait for the camera's next frame when taking a picture.
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// File name "Export" suggests.
+const EXPORT_FILE: &str = "simple-rtsp-viewer-cameras.json";
 
 /// What to do with a picture of a camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +91,36 @@ impl SimpleRtspViewerApp {
                 Ok(Err(_)) => return,
                 Err(_) => Err(format!("\"{label}\" sent no video for the picture.")),
             };
+            // The app may be closing.
+            let _ = reports.send(report);
+        });
+    }
+}
+
+impl SimpleRtspViewerApp {
+    /// "Export": picks a file and writes the cameras to it, without the logins,
+    /// in the format "Import" reads.
+    pub(super) fn export_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export cameras")
+            .add_filter("JSON", &["json"])
+            .set_file_name(EXPORT_FILE)
+            .save_file()
+        else {
+            return;
+        };
+        self.export_to(path);
+    }
+
+    /// Writes the cameras to `path`, outside the UI thread.
+    pub(super) fn export_to(&mut self, path: PathBuf) {
+        let cameras = self.library.data.cameras.clone();
+        let reports = self.reports.sender.clone();
+        tokio::task::spawn_blocking(move || {
+            let count = cameras.len();
+            let report = import::export(&path, &cameras)
+                .map(|()| format!("{count} camera(s) exported, without the logins."))
+                .map_err(|err| format!("The cameras were not exported: {err}"));
             // The app may be closing.
             let _ = reports.send(report);
         });

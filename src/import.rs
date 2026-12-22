@@ -1,9 +1,13 @@
-//! Config_Importer: reading and validation of the Import_File.
+//! Config_Importer: reading and validation of the Import_File, and writing one
+//! with the app's cameras ("Export").
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use crate::model::Camera;
+use crate::rtsp_url;
+use crate::store::{CameraAuth, StoredCamera};
 
 /// Maximum number of characters accepted for the RTSP URL.
 const MAX_URL_LEN: usize = 2048;
@@ -20,6 +24,8 @@ pub struct ImportedEntry {
     pub raw_url: String,
     pub raw_name: Option<String>,
     pub raw_substream_url: Option<String>,
+    /// Which login the camera uses, for a URL without one.
+    pub login: Option<CameraAuth>,
 }
 
 /// Result of validating/importing a list of `ImportedEntry`.
@@ -31,6 +37,9 @@ pub struct ImportOutcome {
     pub rejected_count: usize,
     /// `true` if there were more than `MAX_CAMERAS` valid entries.
     pub truncated: bool,
+    /// Which login the cameras of an exported file use, by camera `id`. The
+    /// others have it in the URL, or have none.
+    pub logins: HashMap<String, CameraAuth>,
 }
 
 /// Checks whether `url` matches the pattern
@@ -117,6 +126,7 @@ pub fn validate_and_import(entries: &[ImportedEntry]) -> ImportOutcome {
     use std::collections::HashSet;
 
     let mut cameras = Vec::new();
+    let mut logins = HashMap::new();
     let mut rejected_count = 0usize;
     let mut valid_count = 0usize;
     let mut seen_urls: HashSet<&str> = HashSet::new();
@@ -161,6 +171,9 @@ pub fn validate_and_import(entries: &[ImportedEntry]) -> ImportOutcome {
         };
 
         if cameras.len() < MAX_CAMERAS {
+            if let Some(login) = entry.login {
+                logins.insert(entry.raw_url.clone(), login);
+            }
             cameras.push(Camera {
                 // The URL is unique within the import; the app's store
                 // generates the final id when it saves the camera.
@@ -178,6 +191,7 @@ pub fn validate_and_import(entries: &[ImportedEntry]) -> ImportOutcome {
         cameras,
         rejected_count,
         truncated,
+        logins,
     }
 }
 
@@ -190,6 +204,62 @@ struct RawImportEntry {
     name: Option<String>,
     #[serde(default)]
     substream_url: Option<String>,
+    /// Written by "Export"; anything unknown in it is ignored.
+    #[serde(default)]
+    login: Option<serde_json::Value>,
+}
+
+/// Entry written by "Export": the same keys as the ones read, without the
+/// login itself, only which one the camera uses.
+#[derive(serde::Serialize)]
+struct ExportedEntry<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    substream_url: Option<String>,
+    login: &'static str,
+}
+
+/// How each kind of login is written in the file.
+const LOGIN_NAMES: [(CameraAuth, &str); 3] = [
+    (CameraAuth::Shared, "default"),
+    (CameraAuth::Own, "own"),
+    (CameraAuth::None, "none"),
+];
+
+fn login_name(auth: CameraAuth) -> &'static str {
+    match auth {
+        CameraAuth::Shared => LOGIN_NAMES[0].1,
+        CameraAuth::Own => LOGIN_NAMES[1].1,
+        CameraAuth::None => LOGIN_NAMES[2].1,
+    }
+}
+
+fn login_named(name: &str) -> Option<CameraAuth> {
+    LOGIN_NAMES
+        .iter()
+        .find(|(_, known)| *known == name)
+        .map(|(auth, _)| *auth)
+}
+
+/// Writes `cameras` to `path` as an Import_File, to import on another computer
+/// or after reinstalling. Never writes a username or a password: a file like
+/// this one ends up in e-mails and shared folders.
+pub fn export(path: &Path, cameras: &[StoredCamera]) -> std::io::Result<()> {
+    let entries: Vec<ExportedEntry<'_>> = cameras
+        .iter()
+        .map(|camera| {
+            let url = |path: &str| rtsp_url::build(&camera.host, camera.port, path, None);
+            ExportedEntry {
+                name: camera.name.as_deref(),
+                url: url(&camera.main_path),
+                substream_url: camera.sub_path.as_deref().map(url),
+                login: login_name(camera.auth),
+            }
+        })
+        .collect();
+    crate::layout::save_json_atomically(path, &entries)
 }
 
 impl From<RawImportEntry> for ImportedEntry {
@@ -198,6 +268,11 @@ impl From<RawImportEntry> for ImportedEntry {
             raw_url: raw.url,
             raw_name: raw.name,
             raw_substream_url: raw.substream_url,
+            login: raw
+                .login
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .and_then(login_named),
         }
     }
 }
@@ -275,6 +350,120 @@ mod tests {
             raw_url: url.to_string(),
             raw_name: name.map(str::to_string),
             raw_substream_url: None,
+            login: None,
+        }
+    }
+
+    /// A file for one test, deleted when it ends.
+    struct TestFile(std::path::PathBuf);
+
+    impl TestFile {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "export_test_{}_{}.json",
+                std::process::id(),
+                crate::store::new_camera_id()
+            )))
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_exported_camera_says_which_login_it_uses_but_not_the_login() {
+        let file = TestFile::new();
+        let camera = |host: &str, auth| StoredCamera {
+            id: format!("vault-id-{host}"),
+            name: Some("Garage".to_owned()),
+            host: host.to_owned(),
+            port: 554,
+            main_path: "/s1".to_owned(),
+            sub_path: None,
+            auth,
+        };
+        let cameras = [
+            camera("10.0.0.1", CameraAuth::Shared),
+            camera("10.0.0.2", CameraAuth::Own),
+            camera("10.0.0.3", CameraAuth::None),
+        ];
+        export(&file.0, &cameras).expect("the file is written");
+        let text = std::fs::read_to_string(&file.0).expect("the file is there");
+        for login in [
+            r#""login": "default""#,
+            r#""login": "own""#,
+            r#""login": "none""#,
+        ] {
+            assert!(text.contains(login), "{text}");
+        }
+        assert!(!text.contains('@') && !text.contains("vault-id"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_login_in_the_file_is_ignored() {
+        let file = TestFile::new();
+        let text = r#"[
+            {"url": "rtsp://10.0.0.1/s1", "login": "something"},
+            {"url": "rtsp://10.0.0.2/s1", "login": 5},
+            {"url": "rtsp://10.0.0.3/s1", "login": "own"}
+        ]"#;
+        std::fs::write(&file.0, text).expect("the file is written");
+        let outcome = load_import_file(&file.0).expect("the file is read");
+        assert_eq!(outcome.cameras.len(), 3);
+        assert_eq!(
+            outcome.logins,
+            HashMap::from([("rtsp://10.0.0.3/s1".to_owned(), CameraAuth::Own)])
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        // Importing an exported list gives the same cameras, in the same order.
+        #[test]
+        fn property_exported_cameras_come_back(
+            cameras in prop::collection::vec(
+                (
+                    prop::option::of("[^\\p{C}]{1,40}"),
+                    1u16..,
+                    "/[a-zA-Z0-9/_?=&.@:-]{1,30}",
+                    prop::option::of("/[a-zA-Z0-9/_?=&.@:-]{1,30}"),
+                    prop::sample::select(vec![
+                        CameraAuth::Shared, CameraAuth::Own, CameraAuth::None,
+                    ]),
+                ),
+                0..12,
+            )
+        ) {
+            let cameras: Vec<StoredCamera> = cameras
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, port, main_path, sub_path, auth))| StoredCamera {
+                    id: String::new(),
+                    name,
+                    host: format!("10.0.0.{index}"),
+                    port,
+                    sub_path: sub_path.filter(|path| *path != main_path),
+                    main_path,
+                    auth,
+                })
+                .collect();
+            let file = TestFile::new();
+            export(&file.0, &cameras).expect("the file is written");
+            let outcome = load_import_file(&file.0).expect("the file is read");
+            let mut data = crate::store::StoreData::default();
+            let merge = crate::store::merge_imported(
+                &mut data, &outcome.cameras, &outcome.logins, &mut None,
+            );
+            let own = cameras.iter().filter(|camera| camera.auth == CameraAuth::Own).count();
+            prop_assert_eq!(merge.need_login, own);
+            for camera in &mut data.cameras {
+                camera.id.clear();
+            }
+            prop_assert_eq!(data.cameras, cameras);
         }
     }
 
@@ -501,6 +690,7 @@ mod tests {
                     raw_url: u.clone(),
                     raw_name: n.clone(),
                     raw_substream_url: None,
+                    login: None,
                 })
                 .collect();
             let outcome = validate_and_import(&entries);

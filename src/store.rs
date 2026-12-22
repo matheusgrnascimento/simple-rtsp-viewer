@@ -321,6 +321,9 @@ pub struct ImportMerge {
     pub shared_defined: bool,
     /// Per-camera logins to save to the vault, by camera `id`.
     pub own: Vec<(String, Credentials)>,
+    /// New cameras that use a login of their own, which the file did not have:
+    /// the user has to enter it.
+    pub need_login: usize,
 }
 
 /// Merges cameras imported from a `cameras.json` (URLs with the embedded login)
@@ -329,11 +332,14 @@ pub struct ImportMerge {
 /// - cameras with the default login use it, cameras without a login stay
 ///   without one, and cameras with another login get their own login
 ///   (returned in `own`);
+/// - for a URL without a login, `logins` (by camera `id`) has which one the
+///   camera uses, in a file written by "Export";
 /// - cameras already in the library (same host, port and path) are skipped;
 /// - the substream is only kept if it is on the same host and port.
 pub fn merge_imported(
     data: &mut StoreData,
     imported: &[Camera],
+    logins: &HashMap<String, CameraAuth>,
     shared: &mut Option<Credentials>,
 ) -> ImportMerge {
     let mut merge = ImportMerge::default();
@@ -380,6 +386,9 @@ pub fn merge_imported(
                 stored.auth = CameraAuth::Own;
                 merge.own.push((stored.id.clone(), login));
             }
+        } else if let Some(auth) = logins.get(&camera.id) {
+            stored.auth = *auth;
+            merge.need_login += usize::from(*auth == CameraAuth::Own);
         }
 
         data.cameras.push(stored);
@@ -483,6 +492,7 @@ mod tests {
                 ),
                 imported("rtsp://camuser:pw@192.168.50.123:554/stream1", None, None),
             ],
+            &HashMap::new(),
             &mut shared,
         );
 
@@ -516,6 +526,7 @@ mod tests {
                 imported("rtsp://other:x@10.0.0.5/live", None, None),
                 imported("rtsp://10.0.0.6/live", None, None),
             ],
+            &HashMap::new(),
             &mut shared,
         );
 
@@ -539,6 +550,7 @@ mod tests {
                 Some("rtsp://u:p@10.0.0.9/s2"),
                 None,
             )],
+            &HashMap::new(),
             &mut shared,
         );
         assert_eq!(data.cameras[0].sub_path, None);
@@ -546,6 +558,7 @@ mod tests {
         let merge = merge_imported(
             &mut data,
             &[imported("rtsp://10.0.0.5:554/s1", None, None)],
+            &HashMap::new(),
             &mut shared,
         );
         assert_eq!(merge.added, 0);
@@ -609,6 +622,7 @@ mod tests {
                 None,
                 Some("Living room"),
             )],
+            &HashMap::new(),
             &mut shared,
         );
         save(&path, &data).unwrap();

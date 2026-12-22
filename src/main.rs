@@ -188,7 +188,7 @@ fn import_into_library(
     } else {
         outcome.cameras
     };
-    let merge = store::merge_imported(data, &cameras, shared);
+    let merge = store::merge_imported(data, &cameras, &outcome.logins, shared);
 
     if merge.shared_defined {
         if let Some(login) = shared.as_ref() {
