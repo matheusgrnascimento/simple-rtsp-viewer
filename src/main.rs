@@ -12,6 +12,7 @@ mod discovery;
 mod grid;
 mod import;
 mod layout;
+mod logging;
 mod miniplayer;
 mod model;
 mod pixel;
@@ -242,23 +243,16 @@ fn app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
-    // Installs the `tracing` subscriber so the log events emitted by the other
-    // modules (import, layout, streaming) are actually recorded (Requirements
-    // 1.4, 3.3, 5.4, 5.7, 8.3). The level can be changed at runtime with the
-    // `RUST_LOG` environment variable; without it, logs from the `info` level
-    // up.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    // Records the log events emitted by the other modules (Requirements 1.4,
+    // 3.3, 5.4, 5.7, 8.3).
+    logging::init();
 
     // One app per Windows session: launching it again shows the running one.
     let Some(_instance) = shell::claim_single_instance() else {
         tracing::info!("the app is already running; showing it");
         return Ok(());
     };
+    logging::open_file();
     // The notification area icon, which keeps the app reachable while its
     // window is hidden in the background.
     let shell = shell::Shell::start();

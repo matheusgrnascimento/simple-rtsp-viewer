@@ -392,6 +392,12 @@ pub fn uninstall(keep_settings: bool, progress: &mut dyn FnMut(f32, &str)) -> Re
     if folder.exists() {
         std::fs::remove_dir_all(&folder).map_err(os_error)?;
     }
+    // The app's log.
+    if let (Some(settings), Ok(local)) = (SETTINGS_FOLDER, known_folder(&FOLDERID_LocalAppData)) {
+        let _ = std::fs::remove_dir_all(local.join(settings).join("logs"));
+        // Only if nothing else is in it.
+        let _ = std::fs::remove_dir(local.join(settings));
+    }
     let key = wide(&uninstall_key());
     // SAFETY: deletes this app's own key.
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
