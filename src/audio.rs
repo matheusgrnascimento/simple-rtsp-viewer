@@ -9,7 +9,7 @@
 //! dropped instead of the delay growing.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -108,6 +108,8 @@ struct Shared {
     sample_rate: u32,
     /// Volume (0 to 1) as `f32` bits.
     volume: AtomicU32,
+    /// The device stopped for good; see `AudioOutput::is_lost`.
+    lost: AtomicBool,
     max_samples: usize,
     prebuffer_samples: usize,
 }
@@ -119,6 +121,7 @@ impl Shared {
             ring: Mutex::new(Ring::new()),
             sample_rate,
             volume: AtomicU32::new(DEFAULT_VOLUME.to_bits()),
+            lost: AtomicBool::new(false),
             max_samples: (per_second * MAX_BUFFERED.as_secs_f64()) as usize,
             prebuffer_samples: (per_second * PREBUFFER.as_secs_f64()) as usize,
         }
@@ -245,6 +248,19 @@ impl AudioOutput {
         }
     }
 
+    /// The device was disconnected or is no longer the default one. WASAPI does
+    /// not move the sound to the new device: this output stays silent forever
+    /// and a new one has to be opened.
+    pub fn is_lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Relaxed)
+    }
+
+    /// Simulates losing the device (tests).
+    #[cfg(test)]
+    pub fn lose(&self) {
+        self.shared.lost.store(true, Ordering::Relaxed);
+    }
+
     /// Volume from 0 (silent) to 1 (full).
     pub fn set_volume(&self, volume: f32) {
         self.shared
@@ -284,6 +300,7 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let shared = shared.clone();
+    let error_shared = shared.clone();
     // Reused by every callback, so the audio thread does not allocate.
     let mut scratch: Vec<f32> = Vec::new();
     device
@@ -296,10 +313,25 @@ where
                     *out = T::from_sample(*sample);
                 }
             },
-            |err| tracing::debug!(error = %err, "audio output stream event"),
+            move |err| {
+                tracing::debug!(error = %err, "audio output stream event");
+                if ends_the_stream(err.kind()) {
+                    error_shared.lost.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )
         .map_err(|err| err.to_string())
+}
+
+/// Whether the output is dead after an error of this kind. The others are only
+/// notices: a glitch, a thread priority refused or a route change that `cpal`
+/// already followed.
+fn ends_the_stream(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged
+    )
 }
 
 #[cfg(test)]
@@ -309,6 +341,17 @@ mod tests {
     /// Interleaved stereo with `frames` frames: left = `left`, right = `right`.
     fn stereo(frames: usize, left: f32, right: f32) -> Vec<f32> {
         (0..frames).flat_map(|_| [left, right]).collect()
+    }
+
+    #[test]
+    fn a_lost_or_replaced_device_ends_the_stream_and_a_glitch_does_not() {
+        use cpal::ErrorKind;
+        for kind in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated] {
+            assert!(ends_the_stream(kind), "{kind:?}");
+        }
+        for kind in [ErrorKind::Xrun, ErrorKind::RealtimeDenied] {
+            assert!(!ends_the_stream(kind), "{kind:?}");
+        }
     }
 
     #[test]

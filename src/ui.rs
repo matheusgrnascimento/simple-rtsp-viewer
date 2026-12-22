@@ -43,6 +43,14 @@ const TOAST_DURATION: Duration = Duration::from_millis(2800);
 const TOAST_FADE_IN: Duration = Duration::from_millis(150);
 const TOAST_FADE_OUT: Duration = Duration::from_millis(350);
 
+/// Pause before opening the sound output again after its device went away or
+/// the default one changed: Windows takes a moment to settle on the new one.
+const AUDIO_REOPEN_DELAY: Duration = Duration::from_millis(500);
+/// Pause before trying again after the sound output failed to open.
+const AUDIO_RETRY_DELAY: Duration = Duration::from_secs(3);
+/// Start of the error shown when there is no sound output.
+const AUDIO_UNAVAILABLE: &str = "The camera sound is unavailable";
+
 /// Maximum width of a toast; longer messages wrap.
 const TOAST_MAX_WIDTH: f32 = 420.0;
 
@@ -131,6 +139,9 @@ struct AudioState {
     /// Opening the device failed; remembered so the error shows once, not on
     /// every enlarge.
     open_failed: bool,
+    /// When to try opening the device again, after it was lost or failed to
+    /// open while a camera should be playing.
+    retry_at: Option<Instant>,
     /// The device is running (a camera is enlarged and not muted).
     playing: bool,
     muted: bool,
@@ -144,6 +155,7 @@ impl AudioState {
             output: None,
             open: AudioOutput::open,
             open_failed: false,
+            retry_at: None,
             playing: false,
             muted: false,
             volume: audio::DEFAULT_VOLUME,
@@ -739,22 +751,49 @@ impl SimpleRtspViewerApp {
         if self.audio.output.is_some() {
             return;
         }
+        self.audio.retry_at = None;
         match (self.audio.open)() {
             Ok(output) => {
                 output.set_volume(self.audio.volume);
                 self.audio.output = Some(output);
                 self.audio.open_failed = false;
+                // The sound is back: its error no longer applies.
+                if self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.text.starts_with(AUDIO_UNAVAILABLE))
+                {
+                    self.notice = None;
+                }
             }
             Err(err) => {
-                tracing::warn!(error = %err, "audio output unavailable");
                 if !self.audio.open_failed {
-                    self.show_notice(
-                        NoticeKind::Error,
-                        format!("The camera sound is unavailable: {err}"),
-                    );
+                    tracing::warn!(error = %err, "audio output unavailable");
+                    self.show_notice(NoticeKind::Error, format!("{AUDIO_UNAVAILABLE}: {err}"));
                 }
                 self.audio.open_failed = true;
+                self.audio.retry_at = Some(Instant::now() + AUDIO_RETRY_DELAY);
             }
+        }
+    }
+
+    /// Runs once per frame: when the output device goes away or stops being
+    /// the default one (headphones plugged in or out), drops it and, a moment
+    /// later, opens the new default one. Also tries again after a failure to
+    /// open, so the sound starts when a device appears.
+    fn recover_audio(&mut self, now: Instant) {
+        if self.audio.output.as_ref().is_some_and(AudioOutput::is_lost) {
+            tracing::info!("the audio output device changed or went away");
+            self.audio.output = None;
+            self.audio.playing = false;
+            self.audio.retry_at = Some(now + AUDIO_REOPEN_DELAY);
+            // No output, no sinks: the streams stop decoding the sound.
+            for stream in self.streams.values() {
+                stream.audio.send_replace(None);
+            }
+        } else if self.audio.retry_at.is_some_and(|at| now >= at) {
+            self.audio.retry_at = None;
+            self.sync_audio();
         }
     }
 
@@ -2362,6 +2401,7 @@ impl SimpleRtspViewerApp {
     /// everything.
     fn ui(&mut self, ctx: &egui::Context) -> bool {
         let received_update = self.drain_camera_events(ctx);
+        self.recover_audio(Instant::now());
         if self.window.mode == Mode::Mini {
             self.draw_miniplayer(ctx);
             return received_update;
@@ -2787,6 +2827,59 @@ mod tests {
             app.set_enlarged(Some("a".to_string()));
             assert!(!app.audio.open_failed);
             assert!(sink_of(app, "a").is_some());
+        });
+    }
+
+    #[test]
+    fn the_sound_moves_to_the_new_device_when_the_old_one_is_lost() {
+        with_app(vec![stored("a", "/a", None)], |app| {
+            app.set_enlarged(Some("a".to_string()));
+            let old = sink_of(app, "a").expect("the camera plays");
+            app.set_volume(0.8);
+
+            let lost_at = Instant::now();
+            app.audio.output.as_ref().unwrap().lose();
+            app.recover_audio(lost_at);
+            assert!(app.audio.output.is_none());
+            assert!(sink_of(app, "a").is_none());
+
+            // Not before Windows settles on the new device.
+            app.recover_audio(lost_at + AUDIO_REOPEN_DELAY / 2);
+            assert!(app.audio.output.is_none());
+
+            app.recover_audio(lost_at + AUDIO_REOPEN_DELAY);
+            let new = sink_of(app, "a").expect("the camera plays again");
+            assert!(!new.same_output(&old));
+            assert!(app.audio.playing);
+            assert!(app.notice.is_none());
+        });
+    }
+
+    #[test]
+    fn the_sound_starts_when_a_device_appears() {
+        with_app(vec![stored("a", "/a", None)], |app| {
+            app.audio.open = || Err("no audio output device".to_string());
+            app.set_enlarged(Some("a".to_string()));
+            assert!(app.notice.is_some());
+
+            app.audio.open = || Ok(AudioOutput::detached(48_000));
+            app.recover_audio(Instant::now() + AUDIO_RETRY_DELAY);
+            assert!(sink_of(app, "a").is_some());
+            assert!(app.notice.is_none(), "the error went away with its cause");
+        });
+    }
+
+    #[test]
+    fn a_lost_device_is_not_reopened_while_nothing_plays() {
+        with_app(vec![stored("a", "/a", None)], |app| {
+            app.set_enlarged(Some("a".to_string()));
+            app.set_enlarged(None);
+            let lost_at = Instant::now();
+            app.audio.output.as_ref().unwrap().lose();
+            app.recover_audio(lost_at);
+            app.recover_audio(lost_at + AUDIO_REOPEN_DELAY);
+            assert!(app.audio.output.is_none());
+            assert!(app.audio.retry_at.is_none());
         });
     }
 
