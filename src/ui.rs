@@ -8,10 +8,9 @@
 //!
 //! No network I/O, decoding or file write happens directly on the UI thread:
 //! communication with the `Stream_Manager` goes through channels
-//! (`tokio::sync::mpsc`) and the library write is triggered with `tokio::spawn`
-//! (fire-and-forget), as in design.md. The exceptions are the Windows
-//! credential vault, written right when the user saves a login, and the
-//! "Import" file picker.
+//! (`tokio::sync::mpsc`) and the library is written by a thread of its own
+//! (`store::LibraryWriter`). The exceptions are the Windows credential vault,
+//! written right when the user saves a login, and the "Import" file picker.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -30,7 +29,7 @@ use crate::pixel::{self, border_rect, hairline_stroke, snap_pos, snap_rect};
 use crate::probe::Probe;
 use crate::shell::{self, Placement, Shell, Window};
 use crate::sidebar::{self, AudioControls, CameraEntry, SidebarAction, SidebarInput, Viewing};
-use crate::store::{self, CameraLibrary};
+use crate::store::{self, CameraLibrary, LibraryWriter};
 use crate::streaming::{StreamChannels, StreamManagerHandle};
 use crate::theme;
 use crate::widgets;
@@ -392,6 +391,8 @@ pub struct SimpleRtspViewerApp {
     stream_manager_handle: StreamManagerHandle,
     /// Camera library (stored list and logins), source of `cameras`.
     library: CameraLibrary,
+    /// Writes `library` to its file.
+    library_writer: LibraryWriter,
     /// Open dialog, if any.
     dialog: Option<Dialog>,
     /// Error message in the notice bar, if any.
@@ -502,6 +503,7 @@ impl SimpleRtspViewerApp {
             zoom: Zoom::default(),
             high_resolution: false,
             stream_manager_handle,
+            library_writer: LibraryWriter::start(library.path.clone()),
             library,
             dialog: None,
             notice: None,
@@ -1608,27 +1610,11 @@ impl SimpleRtspViewerApp {
         }
     }
 
-    /// Triggers the async (fire-and-forget) write of the camera library,
-    /// without blocking the UI thread (Requirement 5.1). The disk write runs on
-    /// a thread of tokio's blocking pool via `spawn_blocking`; failures are
-    /// logged, without interrupting the app (Requirement 5.7).
+    /// Queues the write of the camera library, without blocking the UI thread
+    /// (Requirement 5.1); failures are logged, without interrupting the app
+    /// (Requirement 5.7). See `store::LibraryWriter`.
     fn persist_library(&self) {
-        let path = self.library.path.clone();
-        let data = self.library.data.clone();
-
-        tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || store::save(&path, &data)).await;
-
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::error!(error = %err, "failed to save the camera list");
-                }
-                Err(join_err) => {
-                    tracing::error!(error = %join_err, "failed to run the background camera list write");
-                }
-            }
-        });
+        self.library_writer.save(self.library.data.clone());
     }
 
     /// Camera name for messages (or the address, if it has no name).

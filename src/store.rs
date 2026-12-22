@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
 
@@ -186,6 +188,75 @@ pub fn save(path: &Path, data: &StoreData) -> std::io::Result<()> {
     crate::layout::save_json_atomically(path, data)
 }
 
+/// Writes the library on a thread of its own, one write at a time and in the
+/// order the changes were made. With concurrent writes, an older list could
+/// finish last and undo a newer one.
+///
+/// Dropping it waits for the last change to reach the disk, so closing the app
+/// right after a change does not lose it.
+pub struct LibraryWriter {
+    path: PathBuf,
+    /// `None` only while dropping.
+    changes: Option<mpsc::Sender<StoreData>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LibraryWriter {
+    pub fn start(path: PathBuf) -> Self {
+        let (changes, received) = mpsc::channel();
+        let thread_path = path.clone();
+        let thread = std::thread::Builder::new()
+            .name("library-writer".to_owned())
+            .spawn(move || write_changes(&thread_path, &received))
+            .inspect_err(|err| tracing::error!(error = %err, "failed to start the library writer"))
+            .ok();
+        Self {
+            path,
+            changes: Some(changes),
+            thread,
+        }
+    }
+
+    /// Queues `data` to be written, without blocking. Failures are logged.
+    pub fn save(&self, data: StoreData) {
+        let Some(changes) = &self.changes else {
+            return;
+        };
+        // No writer thread (it could not be started): better a short block of
+        // the caller than a lost change.
+        if let Err(mpsc::SendError(data)) = changes.send(data) {
+            save_or_log(&self.path, &data);
+        }
+    }
+}
+
+impl Drop for LibraryWriter {
+    fn drop(&mut self) {
+        // Closing the channel ends the thread, after what is still queued.
+        self.changes = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Body of the writer thread. Each change is the whole library, so only the
+/// latest of the queued ones is written.
+fn write_changes(path: &Path, changes: &mpsc::Receiver<StoreData>) {
+    while let Ok(mut data) = changes.recv() {
+        while let Ok(newer) = changes.try_recv() {
+            data = newer;
+        }
+        save_or_log(path, &data);
+    }
+}
+
+fn save_or_log(path: &Path, data: &StoreData) {
+    if let Err(err) = save(path, data) {
+        tracing::error!(error = %err, "failed to save the camera list");
+    }
+}
+
 /// New unique id for a camera.
 pub fn new_camera_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -293,6 +364,28 @@ mod tests {
             username: username.to_owned(),
             password: password.to_owned(),
         }
+    }
+
+    #[test]
+    fn quick_changes_are_written_in_order_and_the_last_one_survives_closing() {
+        let path = std::env::temp_dir().join(format!(
+            "simple_rtsp_viewer_writer_{}.json",
+            std::process::id()
+        ));
+        for round in 0..20 {
+            let writer = LibraryWriter::start(path.clone());
+            for change in 0..10 {
+                writer.save(StoreData {
+                    miniplayer_camera: Some(format!("{round}-{change}")),
+                    ..StoreData::default()
+                });
+            }
+            // Closing right after the change waits for it to be written.
+            drop(writer);
+            let saved = load(&path).unwrap().expect("the library was written");
+            assert_eq!(saved.miniplayer_camera, Some(format!("{round}-9")));
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
