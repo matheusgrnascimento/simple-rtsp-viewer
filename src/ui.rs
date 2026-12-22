@@ -23,6 +23,7 @@ use crate::credentials;
 use crate::dialogs::{CameraForm, Dialog, DialogAction, DialogEnv, LoginForm, ScanDialog};
 use crate::grid;
 use crate::import;
+use crate::keys;
 use crate::miniplayer::{self, HeaderAction};
 use crate::model::{Camera, CameraFrame, Connection, ConnectionStatus, DisplaySize, StreamFailure};
 use crate::pixel::{self, border_rect, hairline_stroke, snap_pos, snap_rect};
@@ -246,6 +247,11 @@ fn reorder_and_should_persist(cameras: &[Camera], from: usize, to: usize) -> (Ve
     let reordered = grid::reorder(cameras, from, to);
     let changed = reordered != cameras;
     (reordered, changed)
+}
+
+/// The widget was chosen with Enter or Space, while it had the keyboard focus.
+fn clicked_by_key(response: &egui::Response) -> bool {
+    response.clicked() && !response.clicked_by(egui::PointerButton::Primary)
 }
 
 /// Windows dark theme; without information from the system, assumes dark.
@@ -866,12 +872,13 @@ impl SimpleRtspViewerApp {
     }
 
     /// Keys 1 to 9 open the camera at that position in the grid. Ignored
-    /// while a dialog is open or a text field has focus.
+    /// while a dialog is open: every text field is in a dialog, and the keys
+    /// belong to it.
     fn handle_number_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || ctx.wants_keyboard_input() {
+        if self.dialog.is_some() {
             return;
         }
-        const KEYS: [egui::Key; 9] = [
+        const POSITIONS: [egui::Key; 9] = [
             egui::Key::Num1,
             egui::Key::Num2,
             egui::Key::Num3,
@@ -882,13 +889,10 @@ impl SimpleRtspViewerApp {
             egui::Key::Num8,
             egui::Key::Num9,
         ];
-        let pressed = ctx.input(|input| {
-            if input.modifiers.any() {
-                return None;
-            }
-            KEYS.iter().position(|key| input.key_pressed(*key))
-        });
-        if let Some(index) = pressed {
+        let position = POSITIONS
+            .iter()
+            .position(|key| keys::pressed_once(ctx, *key));
+        if let Some(index) = position {
             self.toggle_enlarged_at(index);
         }
     }
@@ -1199,7 +1203,9 @@ impl SimpleRtspViewerApp {
             probe!(self.probe, format!("tile:{index}:name"), name);
         }
 
-        if response.double_clicked() {
+        widgets::paint_focus(ui, &self.look.palette, &response, rect, TILE_ROUNDING);
+
+        if response.double_clicked() || clicked_by_key(&response) {
             return (BlockAction::Enlarge, is_dragged);
         }
 
@@ -1324,10 +1330,14 @@ impl SimpleRtspViewerApp {
             probe!(self.probe, "tile:enlarged:hint", hint);
         }
 
+        widgets::paint_focus(ui, &self.look.palette, &response, rect, TILE_ROUNDING);
+
+        let back = response.double_clicked() || clicked_by_key(&response);
+
         // With a dialog open the area is inactive and Esc belongs to the
         // dialog.
-        let escape = ui.is_enabled() && ui.input(|input| input.key_pressed(egui::Key::Escape));
-        if response.double_clicked() || escape {
+        let escape = ui.is_enabled() && keys::pressed_once(ui.ctx(), egui::Key::Escape);
+        if back || escape {
             self.set_enlarged(None);
         }
     }
@@ -2598,6 +2608,96 @@ mod tests {
             // A position without a camera does nothing.
             app.toggle_enlarged_at(5);
             assert_eq!(app.enlarged_index(), None);
+        });
+    }
+
+    /// Runs frames of the interface: one with `keys` pressed, then one without
+    /// input. Returns the window commands sent.
+    fn press(
+        app: &mut SimpleRtspViewerApp,
+        ctx: &egui::Context,
+        keys: &[egui::Key],
+    ) -> Vec<egui::ViewportCommand> {
+        let mut commands = Vec::new();
+        for events in [
+            keys.iter().map(|key| crate::keys::press(*key)).collect(),
+            // Released, so the next press is not a repeat.
+            keys.iter()
+                .map(|key| match crate::keys::press(*key) {
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    } => egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed: false,
+                        repeat: false,
+                        modifiers,
+                    },
+                    other => other,
+                })
+                .collect(),
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 760.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                app.ui(ctx);
+            });
+            for viewport in output.viewport_output.values() {
+                commands.extend(viewport.commands.iter().cloned());
+            }
+        }
+        commands
+    }
+
+    fn three_cameras() -> Vec<store::StoredCamera> {
+        ["a", "b", "c"]
+            .map(|id| stored(id, &format!("/main-{id}"), None))
+            .to_vec()
+    }
+
+    /// The app with the Windows fonts, which the interface needs to draw.
+    fn drawable(app: &mut SimpleRtspViewerApp) -> egui::Context {
+        let ctx = egui::Context::default();
+        app.look.icons = theme::install_fonts(&ctx);
+        app.apply_theme(&ctx, true);
+        ctx
+    }
+
+    #[test]
+    fn the_shortcuts_still_work_after_moving_the_focus_with_tab() {
+        use egui::Key::{Enter, Num2, Tab};
+        with_app(three_cameras(), |app| {
+            let ctx = drawable(app);
+            press(app, &ctx, &[Tab]);
+            press(app, &ctx, &[Tab]);
+            assert!(ctx.memory(|memory| memory.focused()).is_some());
+            press(app, &ctx, &[Num2]);
+            assert_eq!(app.enlarged_index(), Some(1));
+
+            // Tab reaches the tiles, and Enter enlarges the focused one. Enter is
+            // pressed only on a tile: "Import" would open a file picker.
+            app.set_enlarged(None);
+            let on_a_tile = |ctx: &egui::Context| {
+                ctx.memory(|memory| memory.focused())
+                    .and_then(|id| ctx.read_response(id))
+                    .is_some_and(|response| response.rect.min.x > sidebar::EXPANDED_WIDTH)
+            };
+            let reached = (0..30).any(|_| {
+                press(app, &ctx, &[Tab]);
+                on_a_tile(&ctx)
+            });
+            assert!(reached, "Tab never reaches a camera");
+            press(app, &ctx, &[Enter]);
+            assert!(app.enlarged.is_some());
         });
     }
     #[test]

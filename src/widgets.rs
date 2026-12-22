@@ -24,6 +24,11 @@ pub const CAMERA_ROW_HEIGHT: f32 = 56.0;
 /// Corner radius of items and buttons (Windows 11 controls).
 pub const CONTROL_ROUNDING: f32 = 4.0;
 
+/// Thickness of the keyboard focus outline.
+const FOCUS_STROKE: f32 = 2.0;
+/// How much an arrow key moves a focused slider.
+const SLIDER_KEY_STEP: f32 = 0.05;
+
 /// Horizontal padding inside an item.
 const PADDING: f32 = 12.0;
 /// Width reserved for the icon of an item; the label starts after it.
@@ -91,6 +96,23 @@ fn pointer(response: Response) -> Response {
     }
 }
 
+/// Outline of the control that has the keyboard focus (reached with Tab), and
+/// scrolls to it. Drawn last, over the control.
+pub fn paint_focus(ui: &Ui, palette: &Palette, response: &Response, rect: Rect, rounding: f32) {
+    if !response.has_focus() {
+        return;
+    }
+    if response.gained_focus() {
+        ui.scroll_to_rect(rect, None);
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    ui.painter().rect_stroke(
+        snap_rect(rect, ppp).shrink(FOCUS_STROKE / 2.0),
+        rounding,
+        egui::Stroke::new(FOCUS_STROKE, palette.text),
+    );
+}
+
 /// Fill of an item: the selected or hover tint, nothing otherwise.
 fn item_fill(skin: &Skin<'_>, response: &Response, selected: bool) -> Option<Color32> {
     if selected || response.is_pointer_button_down_on() {
@@ -146,6 +168,7 @@ pub fn nav_item(
             max_width,
         );
         paint_text_left(ui, galley, label_left, rect.center().y, skin.palette.text);
+        paint_focus(ui, skin.palette, &response, rect, CONTROL_ROUNDING);
     }
     pointer(response)
 }
@@ -201,6 +224,7 @@ pub fn icon_button(
             let pos = snap_pos(rect.center() - galley.size() / 2.0, ppp);
             ui.painter().galley(pos, galley, text_color);
         }
+        paint_focus(ui, skin.palette, &response, rect, CONTROL_ROUNDING);
     }
     pointer(response)
 }
@@ -261,6 +285,7 @@ pub fn button(ui: &mut Ui, skin: &Skin<'_>, glyph: &str, label: &str, primary: b
             );
         }
         paint_text_left(ui, galley, left + icon_width, rect.center().y, text_color);
+        paint_focus(ui, skin.palette, &response, rect, CONTROL_ROUNDING);
     }
     pointer(response)
 }
@@ -318,6 +343,7 @@ pub fn switch_row(ui: &mut Ui, skin: &Skin<'_>, label: &str, value: &mut bool) -
             knob_radius,
             knob_color,
         );
+        paint_focus(ui, skin.palette, &response, rect, CONTROL_ROUNDING);
     }
     pointer(response)
 }
@@ -348,6 +374,22 @@ pub fn slider(
                     *value = new_value;
                     response.mark_changed();
                 }
+            }
+        }
+        if response.has_focus() {
+            // The arrow keys belong to the slider, instead of moving the focus.
+            let filter = egui::EventFilter {
+                horizontal_arrows: true,
+                ..Default::default()
+            };
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
+            let steps = ui.input(|input| {
+                input.num_presses(egui::Key::ArrowRight) as f32
+                    - input.num_presses(egui::Key::ArrowLeft) as f32
+            });
+            if steps != 0.0 {
+                *value = (*value + steps * SLIDER_KEY_STEP).clamp(0.0, 1.0);
+                response.mark_changed();
             }
         }
     }
@@ -396,6 +438,7 @@ pub fn slider(
             hairline_stroke(ppp, palette.control_stroke),
         );
         ui.painter().circle_filled(center, inner, palette.accent);
+        paint_focus(ui, skin.palette, &response, rect, CONTROL_ROUNDING);
     }
     pointer(response)
 }
@@ -519,6 +562,7 @@ pub fn camera_row(
             address_center,
             palette.text_secondary,
         );
+        paint_focus(ui, skin.palette, &response, rect, CONTROL_ROUNDING);
     }
     pointer(response).on_hover_text(format!("{name}\n{address} · {}", connection.label()))
 }
@@ -556,6 +600,7 @@ pub fn camera_chip(
             3.5,
             status_color(connection),
         );
+        paint_focus(ui, skin.palette, &response, rect, CONTROL_ROUNDING);
     }
     pointer(response)
 }
@@ -599,5 +644,34 @@ mod tests {
         assert_eq!(color(Reconnecting, login, false), theme::CRITICAL);
         // An old reason does not count once the video is back.
         assert_eq!(color(Connected, login, true), theme::SUCCESS);
+    }
+
+    #[test]
+    fn the_arrow_keys_move_a_focused_slider() {
+        let ctx = egui::Context::default();
+        let palette = Palette::new(true, Color32::BLUE);
+        let mut value = 0.5;
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let skin = Skin {
+                        palette: &palette,
+                        icons: false,
+                    };
+                    slider(ui, &skin, &mut value, 200.0, None).request_focus();
+                });
+            });
+            value
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let right = frame(vec![crate::keys::press(egui::Key::ArrowRight)]);
+        assert!((right - 0.55).abs() < 1e-5, "{right}");
+        let left = frame(vec![crate::keys::press(egui::Key::ArrowLeft)]);
+        assert!((left - 0.5).abs() < 1e-5, "{left}");
     }
 }
