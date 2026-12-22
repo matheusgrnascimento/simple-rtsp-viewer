@@ -19,7 +19,9 @@ Simple RTSP Viewer is a Windows desktop app that shows multiple RTSP cameras in 
 - `src/keys.rs`: keyboard helpers. Use `keys::pressed_once` for shortcuts, so holding a key does not repeat them.
 - `src/logging.rs`: `tracing` setup, console plus a size-limited log file.
 - `src/streaming/`: stream manager, state and frame scaling. `streaming/input.rs` opens every RTSP source (streams, scan, connection test) with FFmpeg allow lists for protocols, formats and codecs: open sources only through it.
-- `src/discovery.rs`: LAN camera discovery.
+- `src/discovery.rs`, `src/onvif.rs`, `src/brands.rs`: LAN camera discovery by RTSP port and by ONVIF (WS-Discovery only: no login is sent and the addresses inside an answer are not used), and the video paths of each brand. Add a brand only with a source from its maker.
+- `src/snapshot.rs`, `src/ui/tasks.rs`: pictures of a camera (file and clipboard), and the work the interface starts outside its thread and reports back as a message.
+- `src/startup.rs`: command line and the "Start with Windows" registry value. The installers remove that value by its name: change it in the three places together.
 - `src/window_mode.rs`, `src/miniplayer.rs`, `src/shell.rs`: window modes (full app, miniplayer, background), the miniplayer's title strip, and the Windows integration (single instance, notification area icon, hiding and placing the window). eframe runs no frame while its window is hidden, so the shell thread shows it again (cloaked) before the app can act on a request.
 - `src/credentials.rs`, `src/store.rs`, `src/import.rs`, `src/model.rs`, `src/rtsp_url.rs`: data, persistence and URLs.
 - `setup.ps1`: Windows environment setup and release build.

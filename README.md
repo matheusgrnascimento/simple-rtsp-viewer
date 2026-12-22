@@ -5,9 +5,10 @@ Simple desktop viewer for watching multiple RTSP cameras in a grid. The project 
 ## Features
 
 - cameras managed by the app itself: add, edit and remove them from the interface;
-- local network discovery, testing each camera with the default login;
+- local network discovery, by RTSP port and by ONVIF, that knows the video paths of the [common brands](#brands);
 - camera logins kept in the Windows Credential Manager, never in a file;
-- import of cameras from a JSON file;
+- import and export of the list of cameras as a JSON file;
+- **pictures** of a camera, saved to a file or copied, at the full resolution of the stream being shown;
 - a **sidebar** (collapsible to icons) with the actions, the list of cameras with their live status, and, for the enlarged camera, its resolution, sound and a way back to the grid. Nothing floats over the video, so no control can cover another or the picture;
 - simultaneous display of the streams in a responsive grid that picks the number of columns that gives the largest video for the window shape;
 - visual indicators for connected, reconnecting and failed streams;
@@ -24,7 +25,8 @@ Simple desktop viewer for watching multiple RTSP cameras in a grid. The project 
 - Windows 11 look: light/dark theme following the system, Windows accent color, Segoe fonts and Mica backdrop;
 - one app per Windows session: opening it again brings the running window to the front;
 - runs in the background with an icon in the notification area, and a **miniplayer** of a chosen camera on right-click (see [Background and miniplayer](#background-and-miniplayer));
-- grid order, volume, sidebar state and window size and position saved automatically;
+- optional start with Windows, in the background;
+- grid order, volume, sidebar state, and the size and position of the window and of the miniplayer saved automatically;
 - support for cameras with authentication, without exposing credentials in the logs.
 
 ## Requirements
@@ -76,21 +78,40 @@ The bundled FFmpeg build is licensed under the GPL v3; its license is installed 
 
 Cameras are managed from the sidebar (the button at its top collapses it to icons; hover an icon for its name):
 
-- **Add camera**: address, port, name, main stream and substream paths, and the login (the default one, one for this camera only, or none). A full address (`rtsp://user:password@192.168.1.10:554/stream1`, as in the camera's manual) pasted in the address field fills the other fields; its login becomes the login of this camera only, unless it is the default one, and the substream is cleared when the path is not the usual one, for you to fill in. The "Test connection" button checks the camera before saving.
-- **Scan network**: probes the RTSP port (554 by default) on every address of the local network, limited to 254 addresses per interface, and opens the video paths (`/stream1` and `/stream2` by default) **without a login**. Cameras that respond are listed with their IP and resolution, and you choose which ones to add. Devices that ask for a login are listed as such, and get the default login only when you click **Test login** (or test them all): in RTSP the device decides how the password is sent, and a device that is not a camera of yours could ask for it in plain text, so test only devices you recognize.
-- **Import**: merges the cameras from a JSON file (format below) into the list.
+- **Add camera**: address, port, name, brand, main stream and substream paths, and the login (the default one, one for this camera only, or none). Choosing the brand fills in its [paths and port](#brands). A full address (`rtsp://user:password@192.168.1.10:554/stream1`, as in the camera's manual) pasted in the address field fills the other fields; its login becomes the login of this camera only, unless it is the default one, and the substream is cleared when the path is not of a known brand, for you to fill in. The "Test connection" button checks the camera before saving.
+- **Scan network**: probes the RTSP port (554 by default) on every address of the local network, limited to 254 addresses per interface, asks the same addresses which ONVIF cameras are there, and opens the video paths **without a login**: the ones of the last camera added, then the ones of every known brand, or only the brand you choose. A camera that answers ONVIF is listed with its name, and the paths of its brand are tried first; if its RTSP port is closed, the list says so, because RTSP is usually an option in the camera's settings. Cameras that respond are listed with their IP and resolution, and you choose which ones to add. Devices that ask for a login are listed as such, and get the default login only when you click **Test login** (or test them all): in RTSP the device decides how the password is sent, and a device that is not a camera of yours could ask for it in plain text, so test only devices you recognize. A refused login is never tried again on the other paths, because cameras lock the login after a few wrong attempts.
 - **Refresh** (`F5`): reconnects every camera, without waiting for the reconnection backoff.
 - **Full screen** (`F11`): only the video, on the whole screen. `F11` or the context menu of a camera leaves it, and so does `Esc` in the grid.
-- **Default login**: username and password used by the cameras (and by the network scan). They are kept in the Windows Credential Manager as a generic credential of the "Simple RTSP Viewer" service.
+- **Default login**: username and password used by the cameras, and by the network scan on the devices you choose to test. They are kept in the Windows Credential Manager as a generic credential of the "Simple RTSP Viewer" service.
+- **More**: **Import cameras…** merges the cameras of a JSON file (format below) into the list, **Export cameras…** saves the list to such a file, and **Start with Windows** (see [Background and miniplayer](#background-and-miniplayer)).
 - **Cameras list**: every camera with a status dot (green connected, amber connecting, red disconnected or waiting for you to fix something, such as a refused login), its name and address. Click one to enlarge it (click it again to go back); right-click to edit or remove it. Right-clicking a tile in the grid offers the same.
+
+**Save picture**, in the sidebar while a camera is enlarged or in the context menu of any camera, saves the current picture as a PNG in `Pictures\Simple RTSP Viewer`, named after the camera, the date and the time. The button next to it copies the picture instead. Both take it at the full resolution of the stream being shown, whatever the zoom or the size of the window: turn on **Higher resolution** for the best picture.
 
 When a camera has no video, its tile says why: **Login refused**, **Camera not answering** (off, or a wrong address), **Stream path not found**, **Video not supported** or, when a connection drops, **Reconnecting…**. The app keeps trying by itself, up to every 30 seconds; a refused login is repeated much less often (30 seconds, then up to 10 minutes), because cameras lock the login after a few wrong attempts. Changing the login or using **Refresh** tries again at once.
 
-The list is stored in `%APPDATA%\Simple RTSP Viewer\cameras.json`, without any password, already in grid order. The same file keeps the volume, the mute choice, the sidebar state and the size and position of the window for the next time the app opens.
+The list is stored in `%APPDATA%\Simple RTSP Viewer\cameras.json`, without any password, already in grid order. The same file keeps the volume, the mute choice, the sidebar state, the size and position of the window and the position of the miniplayer for the next time the app opens.
+
+### Brands
+
+In RTSP each maker chooses the path of the video. The app knows the ones below, from each maker's support pages or manuals; only TP-Link Tapo was tested with a real camera. A model can differ, or have the paths changed in its settings: if so, choose **Other** in the scan, or type the paths in the camera's form.
+
+| Brand | Main stream | Substream | Port |
+|---|---|---|---|
+| TP-Link Tapo, VIGI | `/stream1` | `/stream2` | 554 |
+| Intelbras, Dahua, Amcrest | `/cam/realmonitor?channel=1&subtype=0` | `/cam/realmonitor?channel=1&subtype=1` | 554 |
+| Hikvision | `/Streaming/Channels/101` | `/Streaming/Channels/102` | 554 |
+| Reolink | `/Preview_01_main` | `/Preview_01_sub` | 554 |
+| Uniview | `/media/video1` | `/media/video2` | 554 |
+| Axis | `/axis-media/media.amp` | `/axis-media/media.amp?resolution=640x360` | 554 |
+| Hanwha Wisenet | `/profile2/media.smp` | | 554 |
+| Foscam | `/videoMain` | `/videoSub` | 88 |
+
+A scan looks at one port: for a Foscam camera, choose the brand (or type its port) in the scan.
 
 ### Import file
 
-The import file is a JSON file with a list of cameras. The `url` field is required; `name` and `substream_url` are optional:
+The import file is a JSON file with a list of cameras, up to 64 at a time. The `url` field is required; `name` and `substream_url` are optional:
 
 ```json
 [
@@ -110,6 +131,8 @@ The import file is a JSON file with a list of cameras. The `url` field is requir
 
 On import, the login embedded in the URLs goes to the Credential Manager: the first login found becomes the default login (if there is none yet), and cameras with a different login get their own login. Cameras already in the list are skipped.
 
+**Export cameras…** writes the same format, without any username or password, so the file can be kept as a backup or taken to another computer. Each camera gets a `login` field that says which login it uses: `default` (the default login), `own` (one for this camera only) or `none`. After importing it elsewhere, set the default login and enter the login of the cameras that have their own: the app tells how many there are.
+
 On the first run, if there is a `cameras.json` in the current folder (the format of the previous version), it is imported automatically, keeping the order from `layout.json`. After that, these two files are no longer used; since the old `cameras.json` has the password in plain text, you should delete it. It is ignored by Git to avoid accidentally committing real addresses and credentials.
 
 ## Keyboard
@@ -119,6 +142,8 @@ On the first run, if there is a `cameras.json` in the current folder (the format
 | `1` to `9` | enlarges the camera at that position; again, returns to the grid |
 | `←` `→` | previous and next camera, while one is enlarged |
 | `Esc` | returns to the grid, or leaves the full screen |
+| `Ctrl+S` | saves a picture of the enlarged camera |
+| `Ctrl+C` | copies a picture of the enlarged camera |
 | `F5` | reconnects every camera |
 | `F11` | enters or leaves the full screen |
 | `Tab`, `Enter` | moves between the controls and the cameras (outlined), and uses the outlined one |
@@ -132,9 +157,12 @@ Only one copy of the app runs per Windows session. Opening it again (from the St
 Closing the window does not close the app: it keeps running in the background, with its icon in the notification area (next to the clock; it may be in the overflow menu behind the arrow). The first time, a notification says so. In the background no camera is open, so the app uses no network or CPU for video.
 
 - **Click** the icon to open the app again, as it was.
-- **Right-click** the icon to open the **miniplayer**: a small window, always on top, in the bottom-right corner of the screen, with one camera (its substream, without sound). Right-click again to close it. Drag it by its title or its video to move it; its buttons open the full app or close it, and double-clicking the video opens the full app.
-- The miniplayer shows the camera chosen with **Show in miniplayer** in the context menu of a camera (in the sidebar or in the grid), or by right-clicking the miniplayer's video. Without a choice it shows the first camera of the grid. The choice is saved.
-- To close the app for real, use **Quit** in the sidebar.
+- **Right-click** the icon to open the **miniplayer**: a small window, always on top, in the bottom-right corner of the screen, with one camera (its substream, without sound). Right-click the icon again to close it. Drag it by its title or its video to move it: it opens there the next time. Its buttons open the full app or close it, and double-clicking the video opens the full app.
+- **Right-click the miniplayer** for its menu: another camera, **Open Simple RTSP Viewer** and **Quit**.
+- The miniplayer shows the camera chosen in its menu, or with **Show in miniplayer** in the context menu of a camera (in the sidebar or in the grid). Without a choice it shows the first camera of the grid. The choice is saved.
+- To close the app for real, use **Quit** in the miniplayer's menu or in the sidebar.
+
+**More > Start with Windows**, off by default, opens the app in the background when you sign in: only the icon, with no window and no camera open. It is an entry of the current user, that you can also turn off in Windows Settings > Apps > Startup. `"Simple RTSP Viewer.exe" --background` does the same by hand.
 
 The installers close the running app before updating it, also when it is in the background.
 
@@ -158,6 +186,8 @@ The app logs what it does (connections, failures, crashes) to `%LOCALAPPDATA%\Si
 ## Security
 
 Everything a camera sends goes through FFmpeg, so the app opens it with allow lists: only RTSP over TCP (no files or other protocols), only the RTSP demuxer, and only the video codecs of cameras (H.264, HEVC and MJPEG) and the audio codecs above. A stream in any other codec is refused before a decoder is opened for it. Keep the bundled FFmpeg on the latest 7.1.x release.
+
+The network scan stays in the local networks of the computer. The ONVIF search sends one question to them, without any login or anything about you or the computer; it only counts answers that come from the addresses being scanned, uses them to show a name and to choose the paths to try first, and ignores the addresses written inside them.
 
 The setup loads the DLLs it uses only from `System32`, never from the folder it runs in (usually Downloads), where a planted DLL with a system name would otherwise run inside it.
 
