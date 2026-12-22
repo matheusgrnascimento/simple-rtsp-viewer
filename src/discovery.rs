@@ -1,10 +1,11 @@
 //! RTSP camera discovery on the local network.
 //!
 //! In two stages: first it tries to open the RTSP port on every address of the
-//! network interfaces' subnets (parallel TCP connections with a short timeout);
-//! then, only on the addresses that answered, it opens the video paths through
-//! FFmpeg, to confirm it is a camera and read the resolution. Each subnet is
-//! limited to a /24 (254 addresses).
+//! network interfaces' subnets (parallel TCP connections with a short timeout),
+//! while asking which ONVIF cameras are there (`onvif`); then, only on the
+//! addresses with the port open, it opens the video paths of the known brands
+//! through FFmpeg, to confirm it is a camera and read the resolution. Each
+//! subnet is limited to a /24 (254 addresses).
 //!
 //! The scan itself never sends a login. In RTSP the server picks how the client
 //! authenticates, and any device on the network listening on the port could ask
@@ -12,16 +13,17 @@
 //! that ask for a login are listed as such, and get the default login only when
 //! the user chooses to test them (`test_login`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::brands::StreamPaths;
 use crate::credentials::Credentials;
+use crate::onvif::{self, Announcement};
 use crate::rtsp_url;
 use crate::streaming::input;
 
@@ -49,11 +51,14 @@ impl std::fmt::Display for VideoInfo {
     }
 }
 
-/// Address with the RTSP port open and what testing its paths found.
-#[derive(Debug, Clone)]
+/// Camera found on the network, or other device with the RTSP port open, and what
+/// testing its video paths found.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundDevice {
     pub ip: Ipv4Addr,
     pub state: DeviceState,
+    /// What it says about itself, if it is an ONVIF camera.
+    pub announced: Option<Announcement>,
 }
 
 /// What is known about a device with the RTSP port open.
@@ -69,6 +74,8 @@ pub enum DeviceState {
     Verified(FoundVideo),
     /// Not usable: the reason (path not found, login refused...).
     Failed(String),
+    /// An ONVIF camera without the RTSP port open.
+    PortClosed,
 }
 
 /// The video of a device and the paths it opened with.
@@ -144,6 +151,16 @@ pub struct ScanRequest {
     pub paths: Vec<StreamPaths>,
 }
 
+impl ScanRequest {
+    /// The same paths, with the ones of the brand the device announced first.
+    fn for_device(mut self, announced: Option<&Announcement>) -> Self {
+        if let Some(brand) = announced.and_then(|announced| announced.brand) {
+            self.paths.sort_by_key(|paths| paths.main != brand.main);
+        }
+        self
+    }
+}
+
 /// Starts the scan in the background (needs an active tokio runtime) and
 /// returns the progress, updated after each address. `on_progress` is called on
 /// every update (the UI uses it to repaint).
@@ -169,13 +186,14 @@ pub fn start_scan(
             .collect(),
         found: Vec::new(),
     }));
+    let shared = progress.clone();
 
-    tokio::spawn(run_scan(
-        request,
-        hosts.into_iter().collect(),
-        progress.clone(),
-        Arc::new(on_progress),
-    ));
+    tokio::spawn(async move {
+        let hosts = Arc::new(hosts);
+        // At the same time as the search by port.
+        let announced = tokio::spawn(onvif::discover(own, hosts.clone()));
+        run_scan(request, &hosts, announced, shared, Arc::new(on_progress)).await;
+    });
     progress
 }
 
@@ -269,28 +287,42 @@ fn network_label(ip: Ipv4Addr, prefix: u8) -> String {
 
 async fn run_scan(
     request: ScanRequest,
-    hosts: Vec<Ipv4Addr>,
+    hosts: &BTreeSet<Ipv4Addr>,
+    announced: JoinHandle<BTreeMap<Ipv4Addr, Announcement>>,
     progress: SharedProgress,
     on_progress: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let open = find_open_ports(&hosts, request.port, &progress, &on_progress).await;
+    let open = find_open_ports(hosts, request.port, &progress, &on_progress).await;
+    let mut announced = announced.await.unwrap_or_default();
 
     update(&progress, &on_progress, |progress| {
         progress.stage = ScanStage::Probing;
         progress.done = 0;
         progress.total = open.len();
+        // The cameras the search by port cannot see.
+        progress.found = announced
+            .iter()
+            .filter(|(ip, _)| !open.contains(ip))
+            .map(|(ip, announced)| FoundDevice {
+                ip: *ip,
+                state: DeviceState::PortClosed,
+                announced: Some(announced.clone()),
+            })
+            .collect();
     });
 
     let semaphore = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
     let mut probes = JoinSet::new();
     for ip in open {
         let semaphore = semaphore.clone();
-        let request = request.clone();
+        let announced = announced.remove(&ip);
+        let request = request.clone().for_device(announced.as_ref());
         probes.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok()?;
             tokio::task::spawn_blocking(move || FoundDevice {
                 ip,
                 state: probe_device(ip, &request, None),
+                announced,
             })
             .await
             .ok()
@@ -313,7 +345,7 @@ async fn run_scan(
 }
 
 async fn find_open_ports(
-    hosts: &[Ipv4Addr],
+    hosts: &BTreeSet<Ipv4Addr>,
     port: u16,
     progress: &SharedProgress,
     on_progress: &Arc<dyn Fn() + Send + Sync>,
@@ -405,10 +437,16 @@ pub fn test_login(
     let on_progress: Arc<dyn Fn() + Send + Sync> = Arc::new(on_progress);
     set_state(progress, &on_progress, &ips, || DeviceState::Testing);
 
+    let devices: Vec<(Ipv4Addr, ScanRequest)> = {
+        let progress = progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let chosen = progress.found.iter().filter(|it| ips.contains(&it.ip));
+        chosen
+            .map(|it| (it.ip, request.clone().for_device(it.announced.as_ref())))
+            .collect()
+    };
     let semaphore = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
-    for ip in ips {
+    for (ip, request) in devices {
         let semaphore = semaphore.clone();
-        let request = request.clone();
         let credentials = credentials.clone();
         let progress = progress.clone();
         let on_progress = on_progress.clone();
@@ -550,6 +588,82 @@ mod tests {
             probe_device(Ipv4Addr::LOCALHOST, &one, None),
             DeviceState::Failed("path not found".to_owned())
         );
+    }
+
+    #[test]
+    fn the_announced_brand_is_tried_first() {
+        let request = ScanRequest {
+            port: 554,
+            paths: BRANDS.iter().map(Brand::paths).collect(),
+        };
+        let announced = Announcement {
+            name: None,
+            brand: crate::brands::named_in("Reolink"),
+        };
+        let ordered = request.clone().for_device(Some(&announced));
+        assert_eq!(ordered.paths[0].main, "/Preview_01_main");
+        // The others keep their order, and none is added or lost.
+        assert_eq!(ordered.paths[1], request.paths[0]);
+        assert_eq!(ordered.paths.len(), request.paths.len());
+        assert_eq!(request.clone().for_device(None).paths, request.paths);
+        // The paths the user chose are the only ones tried.
+        let one = ScanRequest {
+            port: 554,
+            paths: vec![BRANDS[0].paths()],
+        };
+        assert_eq!(one.clone().for_device(Some(&announced)).paths, one.paths);
+    }
+
+    #[test]
+    fn a_scan_joins_the_open_ports_and_the_announced_cameras() {
+        ffmpeg_next::init().expect("FFmpeg initializes");
+        let (port, _requests) = crate::streaming::test_device::basic_auth();
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        let camera = |name: &str| Announcement {
+            name: Some(name.to_owned()),
+            brand: None,
+        };
+        // Nothing listens on this address of the computer itself.
+        let silent = Ipv4Addr::new(127, 0, 0, 77);
+        let hosts = BTreeSet::from([Ipv4Addr::LOCALHOST, silent]);
+        let progress: SharedProgress = Arc::new(Mutex::new(ScanProgress {
+            stage: ScanStage::Ports,
+            done: 0,
+            total: hosts.len(),
+            networks: Vec::new(),
+            found: Vec::new(),
+        }));
+        let request = ScanRequest {
+            port,
+            paths: vec![BRANDS[0].paths()],
+        };
+        runtime.block_on(async {
+            let announced = BTreeMap::from([
+                (Ipv4Addr::LOCALHOST, camera("Door")),
+                (silent, camera("Garage")),
+            ]);
+            let announced = tokio::spawn(async move { announced });
+            run_scan(
+                request,
+                &hosts,
+                announced,
+                progress.clone(),
+                Arc::new(|| {}),
+            )
+            .await;
+        });
+        let progress = progress.lock().expect("progress");
+        assert_eq!(progress.stage, ScanStage::Done);
+        let expected = [
+            (Ipv4Addr::LOCALHOST, DeviceState::NeedsLogin, "Door"),
+            (silent, DeviceState::PortClosed, "Garage"),
+        ]
+        .map(|(ip, state, name)| FoundDevice {
+            ip,
+            state,
+            announced: Some(camera(name)),
+        });
+        assert_eq!(progress.found, expected);
     }
 
     #[test]

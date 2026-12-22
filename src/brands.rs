@@ -107,6 +107,19 @@ pub fn with_paths(paths: &StreamPaths) -> Option<&'static Brand> {
     with_main_path(&paths.main).filter(|brand| brand.sub == paths.sub.as_deref())
 }
 
+/// The brand `text`, what a camera says about itself, names. A word only counts
+/// from its start: "Praxis" is not "Axis".
+pub fn named_in(text: &str) -> Option<&'static Brand> {
+    let text = text.to_lowercase();
+    let names = |word: &str| {
+        text.match_indices(word)
+            .any(|(at, _)| !text[..at].ends_with(char::is_alphanumeric))
+    };
+    BRANDS
+        .iter()
+        .find(|brand| brand.words.iter().any(|word| names(word)))
+}
+
 /// `port` is the usual one of some brand, so another brand may replace it:
 /// anything else was typed on purpose.
 pub fn is_usual_port(port: &str) -> bool {
@@ -144,6 +157,19 @@ mod tests {
             sub: None,
         };
         assert!(with_paths(&other_sub).is_none());
+    }
+
+    #[test]
+    fn a_brand_is_known_by_what_the_camera_says() {
+        let name = |text: &str| named_in(text).map(|brand| brand.name);
+        assert_eq!(name("AXIS M1065-L"), Some("Axis"));
+        assert_eq!(name("IP camera (Hikvision)"), Some("Hikvision"));
+        assert_eq!(name("Tapo_C200"), Some("TP-Link Tapo, VIGI"));
+        assert_eq!(name("Praxis 3"), None);
+        assert_eq!(name(""), None);
+        for brand in &BRANDS {
+            assert_eq!(named_in(brand.name), Some(brand));
+        }
     }
 
     #[test]

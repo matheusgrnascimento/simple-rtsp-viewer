@@ -617,9 +617,9 @@ impl ScanDialog {
             secondary_text(
                 ui,
                 env,
-                "Looks for the RTSP port on every address of your local network and tests \
-                 the video paths of the known brands without a login. Devices that ask for \
-                 one get the default login only when you test them.",
+                "Looks for cameras on your local network, by their RTSP port and by ONVIF, \
+                 and tests the video paths of the known brands without a login. Devices that \
+                 ask for one get the default login only when you test them.",
             );
             if env.shared.is_none() {
                 ui.add_space(4.0);
@@ -706,7 +706,11 @@ impl ScanDialog {
             .as_ref()
             .map_or(rtsp_url::DEFAULT_PORT, |scan| scan.port);
         if progress.stage == ScanStage::Done && progress.found.is_empty() {
-            secondary_text(ui, env, "No device with this port open was found.");
+            secondary_text(
+                ui,
+                env,
+                "No camera was found: no device has this port open or answers ONVIF.",
+            );
             return;
         }
 
@@ -753,8 +757,17 @@ impl ScanDialog {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for device in &progress.found {
-                    let ip = device.ip.to_string();
-                    if already_added(device) && !matches!(device.state, DeviceState::Failed(_)) {
+                    let announced = device.announced.as_ref();
+                    let name = announced.and_then(|announced| announced.name.as_deref());
+                    let ip = match name {
+                        Some(name) => format!("{} · {name}", device.ip),
+                        None => device.ip.to_string(),
+                    };
+                    let usable = !matches!(
+                        device.state,
+                        DeviceState::Failed(_) | DeviceState::PortClosed
+                    );
+                    if usable && already_added(device) {
                         secondary_text(ui, env, &format!("{ip} · already in the list"));
                         continue;
                     }
@@ -766,7 +779,13 @@ impl ScanDialog {
                                     .entry(device.ip)
                                     .or_insert_with(|| Selection {
                                         checked: true,
-                                        name: format!("Camera {}", device.ip.octets()[3]),
+                                        // With the number, because cameras of the
+                                        // same model announce the same name.
+                                        name: format!(
+                                            "{} {}",
+                                            name.unwrap_or("Camera"),
+                                            device.ip.octets()[3]
+                                        ),
                                     });
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut entry.checked, "");
@@ -784,7 +803,8 @@ impl ScanDialog {
                                 } else {
                                     ""
                                 };
-                                ui.label(format!("{ip} · {}{sub}{open}", video.main));
+                                // The name is already in the field.
+                                ui.label(format!("{} · {}{sub}{open}", device.ip, video.main));
                             });
                         }
                         DeviceState::NeedsLogin => {
@@ -814,6 +834,16 @@ impl ScanDialog {
                         }
                         DeviceState::Failed(err) => {
                             secondary_text(ui, env, &format!("{ip} · port open, but {err}"));
+                        }
+                        DeviceState::PortClosed => {
+                            secondary_text(
+                                ui,
+                                env,
+                                &format!(
+                                    "{ip} · port {port} is closed: turn RTSP on in the camera's \
+                                     settings"
+                                ),
+                            );
                         }
                     }
                 }

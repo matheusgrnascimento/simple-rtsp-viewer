@@ -17,6 +17,7 @@ mod layout;
 mod logging;
 mod miniplayer;
 mod model;
+mod onvif;
 mod pixel;
 mod rtsp_url;
 mod shell;
