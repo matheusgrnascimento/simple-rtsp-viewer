@@ -10,7 +10,9 @@
 //! allocates its own rectangle), inside one scroll area, so a short window
 //! scrolls instead of overlapping rows.
 
-use egui::{vec2, Align, Color32, Frame, Layout, Margin, ScrollArea, Sense, SidePanel};
+use egui::{
+    vec2, Align, Color32, Frame, Layout, Margin, PopupCloseBehavior, ScrollArea, Sense, SidePanel,
+};
 
 use crate::model::Connection;
 use crate::pixel::{hairline, hairline_stroke, snap_rect};
@@ -85,6 +87,9 @@ pub struct SidebarInput<'a> {
     pub enlarged: Option<&'a str>,
     /// `id` of the camera the miniplayer shows.
     pub miniplayer: Option<&'a str>,
+    /// Tells whether Windows starts the app; asked only while the menu that
+    /// shows it is open, because the user can also change it in Windows.
+    pub start_with_windows: fn() -> bool,
     pub viewing: Option<Viewing<'a>>,
 }
 
@@ -99,6 +104,7 @@ pub enum SidebarAction {
     SharedLogin,
     /// Close the app (the window's close button only hides it).
     Quit,
+    SetStartWithWindows(bool),
     ToggleCollapsed,
     /// Enlarge the camera, or go back to the grid if it already is.
     Select(String),
@@ -262,7 +268,6 @@ fn expanded(
 
             let items = [
                 (theme::ICON_SEARCH, "Scan network", "", SidebarAction::Scan),
-                (theme::ICON_IMPORT, "Import", "", SidebarAction::Import),
                 (
                     theme::ICON_REFRESH,
                     "Refresh",
@@ -281,7 +286,6 @@ fn expanded(
                     "",
                     SidebarAction::SharedLogin,
                 ),
-                (theme::ICON_POWER, "Quit", "", SidebarAction::Quit),
             ];
             for (glyph, label, tip, action) in items {
                 let mut item = widgets::nav_item(ui, skin, glyph, label, false);
@@ -292,6 +296,14 @@ fn expanded(
                 if item.clicked() {
                     actions.push(action);
                 }
+            }
+            let more = widgets::nav_item(ui, skin, theme::ICON_MORE, "More", false);
+            probe!(probe, "sidebar:More", more.rect);
+            more_menu(ui, &more, input, actions, probe);
+            let quit = widgets::nav_item(ui, skin, theme::ICON_POWER, "Quit", false);
+            probe!(probe, "sidebar:Quit", quit.rect);
+            if quit.clicked() {
+                actions.push(SidebarAction::Quit);
             }
 
             widgets::divider(ui, skin);
@@ -321,6 +333,47 @@ fn expanded(
                 }
             }
         });
+}
+
+/// Menu of the "More" item, below it: what is seldom used.
+fn more_menu(
+    ui: &egui::Ui,
+    item: &egui::Response,
+    input: &SidebarInput<'_>,
+    actions: &mut Vec<SidebarAction>,
+    _probe: &Probe,
+) {
+    let id = egui::Id::new("simple_rtsp_viewer_more_menu");
+    if item.clicked() {
+        ui.memory_mut(|memory| memory.toggle_popup(id));
+    }
+    egui::popup_below_widget(ui, id, item, PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(200.0);
+        // Flat items, like the ones of the context menus.
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.bg_stroke = egui::Stroke::NONE;
+        }
+        let import = ui.button("Import cameras…");
+        probe!(_probe, "sidebar:more:import", import.rect);
+        if import.clicked() {
+            actions.push(SidebarAction::Import);
+        }
+        ui.separator();
+        let mut on = (input.start_with_windows)();
+        let start = ui
+            .checkbox(&mut on, "Start with Windows")
+            .on_hover_text("Starts in the background, with only the icon next to the clock");
+        probe!(_probe, "sidebar:more:start", start.rect);
+        if start.changed() {
+            actions.push(SidebarAction::SetStartWithWindows(on));
+        }
+    });
 }
 
 /// Context menu of a camera in the list.
@@ -541,7 +594,6 @@ fn rail(
 
             let buttons = [
                 (theme::ICON_SEARCH, "S", "Scan network", SidebarAction::Scan),
-                (theme::ICON_IMPORT, "I", "Import", SidebarAction::Import),
                 (
                     theme::ICON_REFRESH,
                     "R",
@@ -560,7 +612,6 @@ fn rail(
                     "Default login",
                     SidebarAction::SharedLogin,
                 ),
-                (theme::ICON_POWER, "Q", "Quit", SidebarAction::Quit),
             ];
             for (glyph, fallback, tip, action) in buttons {
                 let button = widgets::icon_button(ui, skin, glyph, fallback, size, false, false)
@@ -569,6 +620,16 @@ fn rail(
                 if button.clicked() {
                     actions.push(action);
                 }
+            }
+            let more = widgets::icon_button(ui, skin, theme::ICON_MORE, "…", size, false, false)
+                .on_hover_text("More");
+            probe!(probe, "sidebar:More", more.rect);
+            more_menu(ui, &more, input, actions, probe);
+            let quit = widgets::icon_button(ui, skin, theme::ICON_POWER, "Q", size, false, false)
+                .on_hover_text("Quit");
+            probe!(probe, "sidebar:Quit", quit.rect);
+            if quit.clicked() {
+                actions.push(SidebarAction::Quit);
             }
 
             widgets::divider(ui, skin);

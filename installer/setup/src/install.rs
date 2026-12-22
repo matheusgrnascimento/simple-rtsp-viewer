@@ -19,8 +19,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
 };
 use windows::Win32::System::Registry::{
-    RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
-    RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER,
+    REG_DWORD, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, INFINITE, PROCESS_NAME_FORMAT,
@@ -45,6 +45,27 @@ const UNINSTALLER: &str = "uninstall.exe";
 
 fn uninstall_key() -> String {
     format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{UNINSTALL_KEY_NAME}")
+}
+
+/// Where the app's "Start with Windows" option leaves its value, named after the
+/// app (see `src/startup.rs` in the app): the command, and what Windows keeps
+/// when the user turns it off in the Task Manager.
+const STARTUP_KEYS: [&str; 2] = [
+    r"Software\Microsoft\Windows\CurrentVersion\Run",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+];
+
+/// Deletes a value of the current user's registry, if it is there.
+fn delete_value(key: &str, value: &str) {
+    let (key, value) = (wide(key), wide(value));
+    // SAFETY: two null-terminated strings that outlive the call.
+    let _ = unsafe {
+        RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+        )
+    };
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -401,6 +422,9 @@ pub fn uninstall(keep_settings: bool, progress: &mut dyn FnMut(f32, &str)) -> Re
     let key = wide(&uninstall_key());
     // SAFETY: deletes this app's own key.
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+    for key in STARTUP_KEYS {
+        delete_value(key, APP_NAME);
+    }
     if let (false, Some(settings)) = (keep_settings, SETTINGS_FOLDER) {
         if let Ok(appdata) = known_folder(&FOLDERID_RoamingAppData) {
             let _ = std::fs::remove_dir_all(appdata.join(settings));

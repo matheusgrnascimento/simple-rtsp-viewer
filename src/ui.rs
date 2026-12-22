@@ -10,7 +10,8 @@
 //! communication with the `Stream_Manager` goes through channels
 //! (`tokio::sync::mpsc`) and the library is written by a thread of its own
 //! (`store::LibraryWriter`). The exceptions are the Windows credential vault,
-//! written right when the user saves a login, and the "Import" file picker.
+//! written right when the user saves a login, the "Import" file picker and the
+//! registry value of "Start with Windows".
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use crate::pixel::{self, border_rect, hairline_stroke, snap_pos, snap_rect};
 use crate::probe::Probe;
 use crate::shell::{self, Placement, Shell, Window};
 use crate::sidebar::{self, AudioControls, CameraEntry, SidebarAction, SidebarInput, Viewing};
+use crate::startup;
 use crate::store::{self, CameraLibrary, LibraryWriter, Preferences};
 use crate::streaming::{PictureRequests, StreamChannels, StreamManagerHandle};
 use crate::theme;
@@ -439,8 +441,26 @@ pub struct SimpleRtspViewerApp {
     look: Look,
     /// The window: what it shows and the changes between modes.
     window: WindowState,
+    /// "Start with Windows".
+    startup: StartupOption,
     /// When to compare the remembered choices with the saved ones again.
     preferences_check_at: Instant,
+}
+
+/// How to read and change "Start with Windows", which Windows itself keeps.
+/// Fields so the tests do not touch the real option.
+struct StartupOption {
+    is_on: fn() -> bool,
+    set: fn(bool) -> Result<(), String>,
+}
+
+impl Default for StartupOption {
+    fn default() -> Self {
+        Self {
+            is_on: startup::starts_with_windows,
+            set: startup::set_start_with_windows,
+        }
+    }
 }
 
 /// What the window shows and how it gets there (see `window_mode`).
@@ -475,9 +495,9 @@ struct WindowState {
 }
 
 impl WindowState {
-    fn new() -> Self {
+    fn new(mode: Mode) -> Self {
         Self {
-            mode: Mode::Full,
+            mode,
             layout: Mode::Full,
             transition: None,
             pending: VecDeque::new(),
@@ -536,9 +556,16 @@ impl SimpleRtspViewerApp {
     /// `statuses` are all `Disconnected`, until the matching `StreamTask`
     /// publishes the first status.
     ///
+    /// `mode` is what the window shows first: with `Mode::Hidden`, for an app
+    /// starting in the background, no stream is opened yet.
+    ///
     /// `StreamManagerHandle::new` needs an active tokio runtime on the current
     /// thread; the commands sent here are synchronous.
-    pub fn new(library: CameraLibrary, stream_manager_handle: StreamManagerHandle) -> Self {
+    pub fn new(
+        library: CameraLibrary,
+        stream_manager_handle: StreamManagerHandle,
+        mode: Mode,
+    ) -> Self {
         let preferences = &library.data.preferences;
         let mut app = Self {
             cameras: Vec::new(),
@@ -562,7 +589,8 @@ impl SimpleRtspViewerApp {
             toast: None,
             reports: Reports::new(),
             look: Look::new(true),
-            window: WindowState::new(),
+            window: WindowState::new(mode),
+            startup: StartupOption::default(),
             preferences_check_at: Instant::now() + PREFERENCES_INTERVAL,
         };
         app.rebuild_cameras();
@@ -1109,6 +1137,7 @@ impl SimpleRtspViewerApp {
                 cameras: &entries,
                 enlarged: self.enlarged.as_deref(),
                 miniplayer: self.miniplayer_camera().map(|camera| camera.id.as_str()),
+                start_with_windows: self.startup.is_on,
                 viewing: self.viewing(),
             };
             sidebar::show(ctx, &input, &self.probe)
@@ -1162,6 +1191,7 @@ impl SimpleRtspViewerApp {
             SidebarAction::FullScreen => self.run_command(Command::FullScreen),
             SidebarAction::SharedLogin => self.run_command(Command::SharedLogin),
             SidebarAction::Quit => self.run_command(Command::Quit),
+            SidebarAction::SetStartWithWindows(on) => self.set_start_with_windows(on),
             SidebarAction::ShowInMiniplayer(id) => self.set_miniplayer_camera(id),
             SidebarAction::ToggleCollapsed => self.sidebar_collapsed = !self.sidebar_collapsed,
             SidebarAction::Select(id) => {
@@ -1953,6 +1983,23 @@ impl SimpleRtspViewerApp {
         }
     }
 
+    /// Turns "Start with Windows" on or off.
+    fn set_start_with_windows(&mut self, on: bool) {
+        match (self.startup.set)(on) {
+            Ok(()) if on => self.show_notice(
+                NoticeKind::Success,
+                "The app will start with Windows, in the background: only its icon next to the clock.",
+            ),
+            Ok(()) => {
+                self.show_notice(NoticeKind::Success, "The app will not start with Windows.")
+            }
+            Err(err) => self.show_notice(
+                NoticeKind::Error,
+                format!("\"Start with Windows\" was not changed: {err}"),
+            ),
+        }
+    }
+
     /// "Import": picks a camera file (the `cameras.json` format) and merges its
     /// cameras into the library.
     fn import_file(&mut self) {
@@ -2358,7 +2405,8 @@ impl SimpleRtspViewerApp {
     /// stays in the full app mode and its close button closes the app.
     ///
     /// Puts the window where it was in the previous run, unseen (cloaked) until
-    /// it is in place, with the last steps of a change of mode.
+    /// it is in place, with the last steps of a change of mode. An app starting
+    /// in the background keeps it hidden.
     pub fn with_shell(mut self, shell: Arc<Shell>) -> Self {
         self.window.shell = Some(shell);
         let saved = self
@@ -2367,11 +2415,16 @@ impl SimpleRtspViewerApp {
             .preferences
             .window
             .filter(SavedWindow::is_usable);
-        if let (Some(saved), Some(window)) = (saved, self.window.handle()) {
-            window.set_cloaked(true);
-            self.window.full_placement = Some(Placement::from_saved(saved));
+        let Some(window) = self.window.handle() else {
+            return self;
+        };
+        self.window.full_placement = saved.map(Placement::from_saved);
+        if self.window.mode == Mode::Hidden {
+            self.window.transition = Some(Step::Start);
+        } else if saved.is_some() {
             self.window.transition = Some(Step::Place);
         }
+        window.set_cloaked(self.window.transition.is_some());
         self
     }
 
@@ -2509,7 +2562,10 @@ impl SimpleRtspViewerApp {
         };
         // Step::Style, right away.
         window.set_cloaked(true);
-        if self.window.layout == Mode::Full && target == Mode::Mini {
+        // A placement still waiting is the saved one: the app started in the
+        // background and has not shown the full window yet.
+        let waiting = self.window.full_placement.is_some();
+        if self.window.layout == Mode::Full && target == Mode::Mini && !waiting {
             self.window.full_placement = window.placement();
         }
         if target != self.window.layout {
@@ -2536,7 +2592,11 @@ impl SimpleRtspViewerApp {
             return;
         };
         match step {
-            Step::Style => {}
+            Step::Style | Step::Start => {}
+            Step::Vanish => {
+                window.hide();
+                window.set_cloaked(false);
+            }
             Step::Place => {
                 match self.window.mode {
                     Mode::Mini => {
@@ -2847,9 +2907,14 @@ mod tests {
             shared: None,
             own: HashMap::new(),
         };
-        let mut app = SimpleRtspViewerApp::new(library, handle.clone());
-        // Never open the real audio device in tests.
+        let mut app = SimpleRtspViewerApp::new(library, handle.clone(), Mode::Full);
+        // Never open the real audio device in tests, nor change how Windows
+        // starts.
         app.audio.open = || Ok(AudioOutput::detached(48_000));
+        app.startup = StartupOption {
+            is_on: || false,
+            set: |_| Err("not in tests".to_owned()),
+        };
         // Also stops the streams when the test fails: dropping the runtime
         // waits for them, so the failure would hang the whole suite.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&mut app)));
@@ -3273,6 +3338,33 @@ mod tests {
     }
 
     #[test]
+    fn an_app_started_in_the_background_opens_no_camera_until_shown() {
+        with_app(three_cameras(), |app| {
+            let library = app.library.clone();
+            let handle = app.stream_manager_handle.clone();
+            let mut hidden = SimpleRtspViewerApp::new(library, handle, Mode::Hidden);
+            assert_eq!(hidden.cameras.len(), 3);
+            assert!(hidden.streams.is_empty());
+            let ctx = drawable(&mut hidden);
+            hidden.apply_request(&ctx, Request::ShowFull);
+            assert_eq!(hidden.window.mode, Mode::Full);
+            assert_eq!(hidden.streams.len(), 3);
+        });
+    }
+
+    #[test]
+    fn starting_with_windows_tells_what_happened() {
+        with_app(three_cameras(), |app| {
+            // The option of the tests always fails.
+            app.set_start_with_windows(true);
+            assert!(app.notice.take().is_some() && app.toast.is_none());
+            app.startup.set = |_| Ok(());
+            app.set_start_with_windows(true);
+            assert!(app.notice.is_none() && app.toast.is_some());
+        });
+    }
+
+    #[test]
     fn volume_mute_and_sidebar_are_remembered() {
         with_app(vec![stored("a", "/main-a", None)], |app| {
             assert_eq!(app.audio.volume, audio::DEFAULT_VOLUME);
@@ -3301,6 +3393,7 @@ mod tests {
                     own: HashMap::new(),
                 },
                 app.stream_manager_handle.clone(),
+                Mode::Full,
             );
             assert!((next.audio.volume - 0.8).abs() < 1e-6);
             assert!(next.audio.muted && next.sidebar_collapsed);

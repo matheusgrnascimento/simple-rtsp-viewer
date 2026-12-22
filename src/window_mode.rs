@@ -149,6 +149,8 @@ pub fn mini_window_rect_at(last: PixelRect, work_area: PixelRect, scale: f32) ->
 /// Steps of a change of mode, one per frame. The window is cloaked (invisible
 /// to the user but still painted) during the change, so the user never sees it
 /// half-way, with the old size or the old title bar.
+///
+/// `Start` and `Vanish` are the ones of the app starting in the background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// Cloak the window and change its style (title bar, minimum size, always
@@ -159,6 +161,11 @@ pub enum Step {
     Place,
     /// Show the window again, with the new mode already drawn.
     Reveal,
+    /// First frame of the app, started in the background: eframe always shows
+    /// the window (cloaked, in this case) when it ends.
+    Start,
+    /// Hide the window eframe has just shown.
+    Vanish,
 }
 
 impl Step {
@@ -168,6 +175,8 @@ impl Step {
             Step::Style => Some(Step::Place),
             Step::Place => Some(Step::Reveal),
             Step::Reveal => None,
+            Step::Start => Some(Step::Vanish),
+            Step::Vanish => None,
         }
     }
 }
@@ -332,5 +341,8 @@ mod tests {
         assert_eq!(Step::Style.next(), Some(Step::Place));
         assert_eq!(Step::Place.next(), Some(Step::Reveal));
         assert_eq!(Step::Reveal.next(), None);
+        // Starting in the background takes two.
+        assert_eq!(Step::Start.next(), Some(Step::Vanish));
+        assert_eq!(Step::Vanish.next(), None);
     }
 }

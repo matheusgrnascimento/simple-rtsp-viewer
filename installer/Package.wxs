@@ -50,6 +50,25 @@
                            RebootPrompt="no"
                            Timeout="5" />
 
+    <!-- Removes the value the app's "Start with Windows" option leaves in the
+         user's registry. Not when updating, which keeps the choice. A failure
+         does not stop the uninstall: Windows ignores a program that is gone. -->
+    <CustomAction Id="SetForgetStartup"
+                  Property="WixQuietExecCmdLine"
+                  Value="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v &quot;Simple RTSP Viewer&quot; /f"
+                  Execute="immediate" />
+    <CustomAction Id="ForgetStartup"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec"
+                  Execute="immediate"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="SetForgetStartup" Before="ForgetStartup"
+              Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="ForgetStartup" After="InstallFinalize"
+              Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
     <!-- The final page offers to open the app. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open Simple RTSP Viewer" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />

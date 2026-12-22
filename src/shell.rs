@@ -129,9 +129,10 @@ pub struct InstanceLock {
     _handle: isize,
 }
 
-/// Claims the app for this session. When the app is already running, asks it
-/// to show its window and returns `None`: this launch should exit.
-pub fn claim_single_instance() -> Option<InstanceLock> {
+/// Claims the app for this session. When the app is already running, returns
+/// `None`: this launch should exit. With `show_running`, asks the running one
+/// to show its window.
+pub fn claim_single_instance(show_running: bool) -> Option<InstanceLock> {
     #[cfg(windows)]
     {
         let name = wide(&format!("{MUTEX_NAME}{NAME_SUFFIX}"));
@@ -149,7 +150,9 @@ pub fn claim_single_instance() -> Option<InstanceLock> {
         if already_running {
             // SAFETY: a handle created above, not used afterwards.
             unsafe { CloseHandle(handle) };
-            show_running_app();
+            if show_running {
+                show_running_app();
+            }
             return None;
         }
         Some(InstanceLock {
@@ -158,6 +161,7 @@ pub fn claim_single_instance() -> Option<InstanceLock> {
     }
     #[cfg(not(windows))]
     {
+        let _ = show_running;
         Some(InstanceLock {})
     }
 }

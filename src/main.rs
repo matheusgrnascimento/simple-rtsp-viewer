@@ -21,6 +21,7 @@ mod rtsp_url;
 mod shell;
 mod sidebar;
 mod snapshot;
+mod startup;
 mod store;
 mod streaming;
 mod theme;
@@ -33,9 +34,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use startup::Arguments;
 use store::{CameraAuth, CameraLibrary, StoreData};
 use streaming::StreamManagerHandle;
 use ui::SimpleRtspViewerApp;
+use window_mode::Mode;
 
 /// Maximum time the shutdown waits for the camera threads (and a write that may
 /// be in progress) to finish before abandoning them.
@@ -50,12 +53,11 @@ const LEGACY_LAYOUT_FILE: &str = "layout.json";
 /// Camera file to import on startup (Requirement 1.1): the one passed on the
 /// command line (`simple-rtsp-viewer path/cameras.json`) or, on the first run,
 /// the previous version's `cameras.json` in the current folder.
-fn import_source(first_run: bool) -> Option<PathBuf> {
-    if let Some(arg) = std::env::args_os().nth(1) {
-        return Some(PathBuf::from(arg));
-    }
-    let legacy = PathBuf::from(LEGACY_CAMERAS_FILE);
-    (first_run && legacy.is_file()).then_some(legacy)
+fn import_source(asked: Option<PathBuf>, first_run: bool) -> Option<PathBuf> {
+    asked.or_else(|| {
+        let legacy = PathBuf::from(LEGACY_CAMERAS_FILE);
+        (first_run && legacy.is_file()).then_some(legacy)
+    })
 }
 
 /// Shows a native error message with the specific cause of the import failure,
@@ -103,8 +105,9 @@ fn show_import_summary(outcome: &import::ImportOutcome) {
 }
 
 /// Loads the app's camera library (`%APPDATA%`) and the logins from the Windows
-/// vault, first importing the camera file given by `import_source`, if any.
-fn load_library() -> CameraLibrary {
+/// vault, first importing the camera file given by `import_source`, if any:
+/// `asked` is the one in the command line.
+fn load_library(asked: Option<PathBuf>) -> CameraLibrary {
     let path = store::default_store_path();
     let (mut data, first_run) = match store::load(&path) {
         Ok(Some(data)) => (data, false),
@@ -133,7 +136,7 @@ fn load_library() -> CameraLibrary {
         None
     });
 
-    if let Some(source) = import_source(first_run) {
+    if let Some(source) = import_source(asked, first_run) {
         import_into_library(&mut data, &mut shared, &source, first_run, &path);
     }
 
@@ -253,9 +256,11 @@ fn main() -> eframe::Result {
     // library, and the installers do not ship it.
     ffmpeg_next::util::error::register_all();
 
-    // One app per Windows session: launching it again shows the running one.
-    let Some(_instance) = shell::claim_single_instance() else {
-        tracing::info!("the app is already running; showing it");
+    let arguments = Arguments::parse(std::env::args_os().skip(1));
+    // One app per Windows session: launching it again shows the running one
+    // (unless Windows itself did, at sign in).
+    let Some(_instance) = shell::claim_single_instance(!arguments.background) else {
+        tracing::info!("the app is already running");
         return Ok(());
     };
     logging::open_file();
@@ -263,7 +268,7 @@ fn main() -> eframe::Result {
     // window is hidden in the background.
     let shell = shell::Shell::start();
 
-    let library = load_library();
+    let library = load_library(arguments.import);
 
     // `StreamManagerHandle::new` and `SimpleRtspViewerApp::new` call
     // `tokio::spawn` internally (Requirement 3.1), so a tokio runtime must be
@@ -295,9 +300,15 @@ fn main() -> eframe::Result {
         Box::new({
             let shell = shell.clone();
             move |cc| {
-                let mut app =
-                    SimpleRtspViewerApp::new(library, stream_manager_handle).with_windows_look(cc);
-                match shell::Window::from_handle(cc) {
+                let window = shell::Window::from_handle(cc);
+                let mode = if arguments.background && window.is_some() {
+                    Mode::Hidden
+                } else {
+                    Mode::Full
+                };
+                let mut app = SimpleRtspViewerApp::new(library, stream_manager_handle, mode)
+                    .with_windows_look(cc);
+                match window {
                     Some(window) => {
                         shell.attach(cc.egui_ctx.clone(), window);
                         app = app.with_shell(shell);

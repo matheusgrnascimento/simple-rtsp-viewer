@@ -25,7 +25,6 @@ pub const ICON_VIDEO: &str = "\u{E714}";
 pub const ICON_BACK_TO_WINDOW: &str = "\u{E73F}";
 pub const ICON_FULL_SCREEN: &str = "\u{E740}";
 pub const ICON_SEARCH: &str = "\u{E721}";
-pub const ICON_IMPORT: &str = "\u{E8B5}";
 pub const ICON_KEY: &str = "\u{E8D7}";
 pub const ICON_INFO: &str = "\u{E946}";
 pub const ICON_WARNING: &str = "\u{E7BA}";
@@ -38,6 +37,7 @@ pub const ICON_VOLUME: &str = "\u{E767}";
 pub const ICON_MUTE: &str = "\u{E74F}";
 pub const ICON_OPEN: &str = "\u{E8A7}";
 pub const ICON_POWER: &str = "\u{E7E8}";
+pub const ICON_MORE: &str = "\u{E712}";
 pub const ICON_CAMERA: &str = "\u{E722}";
 pub const ICON_COPY: &str = "\u{E8C8}";
 

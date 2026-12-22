@@ -62,7 +62,11 @@ fn app_with_cameras(count: usize, name_length: usize) -> SimpleRtspViewerApp {
         }),
         own: HashMap::new(),
     };
-    let mut app = SimpleRtspViewerApp::new(library, handle);
+    let mut app = SimpleRtspViewerApp::new(library, handle, Mode::Full);
+    app.startup = StartupOption {
+        is_on: || true,
+        set: |_| Ok(()),
+    };
     app.audio.open = || Ok(AudioOutput::detached(48_000));
 
     app.library.data.cameras = (0..count).map(|i| stored_camera(i, name_length)).collect();
@@ -686,6 +690,63 @@ fn miniplayer_layout_has_no_overlaps() {
                     }
                 }
             }
+        }
+    }
+    drop(_guard);
+    runtime.shutdown_timeout(Duration::from_secs(1));
+}
+
+/// The "More" menu opens inside the window from both forms of the sidebar, and
+/// closes after a choice.
+#[test]
+fn the_more_menu_opens_inside_the_window() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _guard = runtime.enter();
+    for collapsed in [false, true] {
+        for (width, height) in WINDOW_SIZES {
+            let context = format!("collapsed {collapsed}, {width}x{height}");
+            let window = vec2(width, height);
+            let mut app = app_with_cameras(3, 1);
+            app.sidebar_collapsed = collapsed;
+            let ctx = themed_context(&mut app, true);
+            let rects = draw(&mut app, &ctx, window, 1.0);
+            let more = *named(&rects, "sidebar:More").expect("the More item");
+            assert!(named(&rects, "sidebar:more:start").is_none(), "{context}");
+
+            let click = |app: &mut SimpleRtspViewerApp, pos| {
+                for pressed in [true, false] {
+                    let button = egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), window)),
+                        events: vec![egui::Event::PointerMoved(pos), button],
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        app.ui(ctx);
+                    });
+                }
+                draw(app, &ctx, window, 1.0)
+            };
+            let open = click(&mut app, more.center());
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), window);
+            let items: Vec<_> = open
+                .iter()
+                .filter(|(name, _)| name.starts_with("sidebar:more:"))
+                .collect();
+            assert!(!items.is_empty(), "{context}: the menu did not open");
+            for (name, rect) in &items {
+                assert!(within(*rect, screen), "{context}: {name} leaves the window");
+            }
+            // The option of these tests is on: a click turns it off.
+            let start = *named(&open, "sidebar:more:start").expect("the option");
+            let closed = click(&mut app, start.center());
+            assert!(app.toast.is_some(), "{context}: the click did nothing");
+            assert!(named(&closed, "sidebar:more:start").is_none(), "{context}");
         }
     }
     drop(_guard);
