@@ -27,7 +27,8 @@ use crate::model::{CameraFrame, ConnectionStatus, DisplaySize, StreamFailure};
 use super::audio_decode::AudioDecoder;
 use super::scale::output_size;
 use super::state::{
-    backoff_delay, next_connection_state, ConnectionEvent, DEFAULT_MAX_BACKOFF_DELAY,
+    backoff_delay, login_retry_delay, next_connection_state, ConnectionEvent,
+    DEFAULT_MAX_BACKOFF_DELAY,
 };
 
 /// Network timeout of a camera connection.
@@ -222,6 +223,8 @@ async fn run_manager_loop(mut commands: mpsc::UnboundedReceiver<StreamCommand>) 
 fn run_stream_task(rtsp_url: String, channels: StreamChannels, cancel_token: CancellationToken) {
     let mut status = ConnectionStatus::Disconnected;
     let mut attempt: u32 = 0;
+    // Logins refused in a row.
+    let mut refused_logins: u32 = 0;
     let mut last_failure = None;
     // Starts by trying to decode on the GPU; `decode_stream` turns the GPU off
     // for the next attempts of this stream if it fails.
@@ -262,7 +265,16 @@ fn run_stream_task(rtsp_url: String, channels: StreamChannels, cancel_token: Can
                     last_failure = Some(failure);
                 }
 
-                let delay = backoff_delay(attempt, DEFAULT_MAX_BACKOFF_DELAY);
+                // A refused login is repeated much less often: cameras lock
+                // the account after a few wrong attempts.
+                let delay = if failure == StreamFailure::Login {
+                    let delay = login_retry_delay(refused_logins);
+                    refused_logins = refused_logins.saturating_add(1);
+                    delay
+                } else {
+                    refused_logins = 0;
+                    backoff_delay(attempt, DEFAULT_MAX_BACKOFF_DELAY)
+                };
                 attempt = attempt.saturating_add(1);
 
                 if wait_or_cancelled(delay, &cancel_token) {

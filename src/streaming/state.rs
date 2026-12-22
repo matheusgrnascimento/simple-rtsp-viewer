@@ -8,6 +8,10 @@ use crate::model::ConnectionStatus;
 /// 6.3).
 pub const DEFAULT_MAX_BACKOFF_DELAY: Duration = Duration::from_secs(30);
 
+/// First and longest waits after a camera refuses the login.
+const LOGIN_RETRY_DELAY: Duration = Duration::from_secs(30);
+const MAX_LOGIN_RETRY_DELAY: Duration = Duration::from_secs(600);
+
 /// Event that causes a transition in the connection state machine (Requirements
 /// 3.3, 6.1, 6.4, 6.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +66,17 @@ pub fn backoff_delay(attempt: u32, max_delay: Duration) -> Duration {
     let exponential_delay = Duration::from_secs(exponential_secs);
 
     exponential_delay.clamp(min_delay, max_delay)
+}
+
+/// Wait before trying again a login the camera refused, `refused` being the
+/// number of refusals in a row before this one: 30 s, doubling up to 10 min.
+/// Cameras lock the login after a few wrong attempts, so repeating it at the
+/// pace of `backoff_delay` could keep it locked forever. Changing the login or
+/// refreshing reconnects at once.
+pub fn login_retry_delay(refused: u32) -> Duration {
+    LOGIN_RETRY_DELAY
+        .saturating_mul(1u32.checked_shl(refused).unwrap_or(u32::MAX))
+        .min(MAX_LOGIN_RETRY_DELAY)
 }
 
 #[cfg(test)]
@@ -120,6 +135,13 @@ mod tests {
             prop_assert!(d >= Duration::from_secs(1));
             prop_assert!(d <= effective_max);
         }
+    }
+
+    #[test]
+    fn a_refused_login_is_retried_ever_less_often() {
+        let seconds: Vec<u64> = (0..7).map(|n| login_retry_delay(n).as_secs()).collect();
+        assert_eq!(seconds, [30, 60, 120, 240, 480, 600, 600]);
+        assert_eq!(login_retry_delay(u32::MAX), MAX_LOGIN_RETRY_DELAY);
     }
 
     #[test]
