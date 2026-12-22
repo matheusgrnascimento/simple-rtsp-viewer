@@ -871,10 +871,24 @@ impl SimpleRtspViewerApp {
         }
     }
 
-    /// Keys 1 to 9 open the camera at that position in the grid. Ignored
-    /// while a dialog is open: every text field is in a dialog, and the keys
-    /// belong to it.
-    fn handle_number_shortcuts(&mut self, ctx: &egui::Context) {
+    /// Enlarges the camera `step` positions after the enlarged one, going
+    /// around at the ends. Does nothing in the grid.
+    fn step_enlarged(&mut self, step: isize) {
+        let Some(index) = self.enlarged_index() else {
+            return;
+        };
+        let count = self.cameras.len() as isize;
+        let next = (index as isize + step).rem_euclid(count) as usize;
+        self.set_enlarged(Some(self.cameras[next].id.clone()));
+    }
+
+    /// The app's keyboard shortcuts. Ignored while a dialog is open: every text
+    /// field is in a dialog, and the keys belong to it.
+    ///
+    /// - 1 to 9: enlarge the camera at that position in the grid;
+    /// - left and right: the previous and the next camera, with one enlarged;
+    /// - F5: reconnect the cameras.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
             return;
         }
@@ -894,6 +908,18 @@ impl SimpleRtspViewerApp {
             .position(|key| keys::pressed_once(ctx, *key));
         if let Some(index) = position {
             self.toggle_enlarged_at(index);
+        }
+        // With a control focused, the arrows move the focus instead.
+        if ctx.memory(|memory| memory.focused()).is_none() {
+            if keys::pressed_once(ctx, egui::Key::ArrowLeft) {
+                self.step_enlarged(-1);
+            }
+            if keys::pressed_once(ctx, egui::Key::ArrowRight) {
+                self.step_enlarged(1);
+            }
+        }
+        if keys::pressed_once(ctx, egui::Key::F5) {
+            self.run_command(Command::Refresh);
         }
     }
     /// Switches the enlarged camera between its substream and its main stream.
@@ -1390,10 +1416,18 @@ impl SimpleRtspViewerApp {
 
         let icon_space = if self.look.icons { 22.0 } else { 0.0 };
         let painter = ui.painter().with_clip_rect(rect);
-        let wordings = [
-            "Double-click or Esc to go back to the grid",
-            "Esc to go back",
-        ];
+        let wordings: &[&str] = if self.cameras.len() > 1 {
+            &[
+                "Double-click or Esc to go back, ← → for the other cameras",
+                "Double-click or Esc to go back to the grid",
+                "Esc to go back",
+            ]
+        } else {
+            &[
+                "Double-click or Esc to go back to the grid",
+                "Esc to go back",
+            ]
+        };
         let max_width = rect.width() - 24.0 - 24.0 - icon_space;
         let label = wordings.iter().find_map(|wording| {
             let galley = widgets::single_line(
@@ -2424,7 +2458,7 @@ impl SimpleRtspViewerApp {
             self.draw_miniplayer(ctx);
             return received_update;
         }
-        self.handle_number_shortcuts(ctx);
+        self.handle_shortcuts(ctx);
         self.draw_sidebar(ctx);
         self.draw_notice_bar(ctx);
         self.draw_content(ctx);
@@ -2673,8 +2707,24 @@ mod tests {
     }
 
     #[test]
+    fn the_arrow_keys_go_around_the_cameras_only_while_one_is_enlarged() {
+        use egui::Key::{ArrowLeft, ArrowRight, Num3};
+        with_app(three_cameras(), |app| {
+            let ctx = drawable(app);
+            press(app, &ctx, &[ArrowRight]);
+            assert_eq!(app.enlarged_index(), None);
+            press(app, &ctx, &[Num3]);
+            assert_eq!(app.enlarged_index(), Some(2));
+            press(app, &ctx, &[ArrowRight]);
+            assert_eq!(app.enlarged_index(), Some(0));
+            press(app, &ctx, &[ArrowLeft]);
+            assert_eq!(app.enlarged_index(), Some(2));
+        });
+    }
+
+    #[test]
     fn the_shortcuts_still_work_after_moving_the_focus_with_tab() {
-        use egui::Key::{Enter, Num2, Tab};
+        use egui::Key::{Enter, Num2, Tab, F5};
         with_app(three_cameras(), |app| {
             let ctx = drawable(app);
             press(app, &ctx, &[Tab]);
@@ -2682,6 +2732,9 @@ mod tests {
             assert!(ctx.memory(|memory| memory.focused()).is_some());
             press(app, &ctx, &[Num2]);
             assert_eq!(app.enlarged_index(), Some(1));
+            assert!(app.toast.is_none());
+            press(app, &ctx, &[F5]);
+            assert!(app.toast.is_some());
 
             // Tab reaches the tiles, and Enter enlarges the focused one. Enter is
             // pressed only on a tile: "Import" would open a file picker.

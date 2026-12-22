@@ -30,6 +30,8 @@ const HEADER_HEIGHT: f32 = 48.0;
 /// Gap between consecutive rows.
 const ROW_GAP: f32 = 4.0;
 
+/// Hover texts of the actions with a keyboard shortcut.
+const REFRESH_TIP: &str = "Reconnect every camera (F5)";
 /// A camera in the list.
 pub struct CameraEntry<'a> {
     pub id: &'a str,
@@ -247,14 +249,27 @@ fn expanded(
             ui.add_space(4.0);
 
             let items = [
-                (theme::ICON_SEARCH, "Scan network", SidebarAction::Scan),
-                (theme::ICON_IMPORT, "Import", SidebarAction::Import),
-                (theme::ICON_REFRESH, "Refresh", SidebarAction::Refresh),
-                (theme::ICON_KEY, "Default login", SidebarAction::SharedLogin),
-                (theme::ICON_POWER, "Quit", SidebarAction::Quit),
+                (theme::ICON_SEARCH, "Scan network", "", SidebarAction::Scan),
+                (theme::ICON_IMPORT, "Import", "", SidebarAction::Import),
+                (
+                    theme::ICON_REFRESH,
+                    "Refresh",
+                    REFRESH_TIP,
+                    SidebarAction::Refresh,
+                ),
+                (
+                    theme::ICON_KEY,
+                    "Default login",
+                    "",
+                    SidebarAction::SharedLogin,
+                ),
+                (theme::ICON_POWER, "Quit", "", SidebarAction::Quit),
             ];
-            for (glyph, label, action) in items {
-                let item = widgets::nav_item(ui, skin, glyph, label, false);
+            for (glyph, label, tip, action) in items {
+                let mut item = widgets::nav_item(ui, skin, glyph, label, false);
+                if !tip.is_empty() {
+                    item = item.on_hover_text(tip);
+                }
                 probe!(probe, format!("sidebar:{label}"), item.rect);
                 if item.clicked() {
                     actions.push(action);
@@ -476,7 +491,12 @@ fn rail(
             let buttons = [
                 (theme::ICON_SEARCH, "S", "Scan network", SidebarAction::Scan),
                 (theme::ICON_IMPORT, "I", "Import", SidebarAction::Import),
-                (theme::ICON_REFRESH, "R", "Refresh", SidebarAction::Refresh),
+                (
+                    theme::ICON_REFRESH,
+                    "R",
+                    REFRESH_TIP,
+                    SidebarAction::Refresh,
+                ),
                 (
                     theme::ICON_KEY,
                     "L",
