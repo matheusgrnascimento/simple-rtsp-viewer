@@ -2086,6 +2086,7 @@ impl SimpleRtspViewerApp {
             palette: &self.look.palette,
             shared: self.library.shared.as_ref(),
             cameras: &self.library.data.cameras,
+            probe: &self.probe,
         };
         let action = dialog.show(ctx, &env);
         self.apply_dialog_action(action);

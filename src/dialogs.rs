@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::credentials::Credentials;
 use crate::discovery::{self, DeviceState, ScanRequest, ScanStage, SharedProgress, VideoInfo};
 use crate::import;
+use crate::probe::Probe;
 use crate::rtsp_url;
 use crate::store::{self, CameraAuth, ScanSettings, StoredCamera};
 use crate::theme::Palette;
@@ -18,11 +19,15 @@ use crate::theme::Palette;
 /// Width of the dialog content.
 const DIALOG_WIDTH: f32 = 440.0;
 
+/// Height of the buttons that accept or cancel a dialog.
+const FOOTER_HEIGHT: f32 = 32.0;
+
 /// App data the dialogs read.
 pub struct DialogEnv<'a> {
     pub palette: &'a Palette,
     pub shared: Option<&'a Credentials>,
     pub cameras: &'a [StoredCamera],
+    pub probe: &'a Probe,
 }
 
 /// What the app should do after drawing the dialog.
@@ -308,11 +313,11 @@ impl CameraForm {
             });
 
             show_error(ui, env, self.error.as_deref());
-            let (save, cancel) = footer(ui, env.palette, "Save", true);
-            if cancel {
+            let footer = footer(ui, env, "Save", true);
+            if footer.cancel.clicked() {
                 return DialogAction::Close;
             }
-            if save {
+            if footer.accept {
                 match self.validated(env.cameras) {
                     Ok((camera, own)) => return DialogAction::SaveCamera { camera, own },
                     Err(err) => self.error = Some(err),
@@ -381,11 +386,11 @@ impl LoginForm {
                 });
 
             show_error(ui, env, self.error.as_deref());
-            let (save, cancel) = footer(ui, env.palette, "Save", true);
-            if cancel {
+            let footer = footer(ui, env, "Save", true);
+            if footer.cancel.clicked() {
                 return DialogAction::Close;
             }
-            if save {
+            if footer.accept {
                 let login = Credentials {
                     username: self.username.trim().to_owned(),
                     password: self.password.clone(),
@@ -510,20 +515,17 @@ impl ScanDialog {
             ui.add_space(8.0);
 
             ui.add_enabled_ui(!running, |ui| {
-                egui::Grid::new("scan_form")
-                    .num_columns(6)
-                    .spacing([8.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Port");
-                        ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(52.0));
-                        ui.label("Main");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.main_path).desired_width(110.0),
-                        );
-                        ui.label("Substream");
-                        ui.add(egui::TextEdit::singleline(&mut self.sub_path).desired_width(110.0));
-                        ui.end_row();
-                    });
+                // Not a grid: its columns start narrow and cut the paths.
+                ui.horizontal(|ui| {
+                    for (label, value, width) in [
+                        ("Port", &mut self.port, 52.0),
+                        ("Main", &mut self.main_path, 120.0),
+                        ("Substream", &mut self.sub_path, 120.0),
+                    ] {
+                        ui.label(label);
+                        ui.add(egui::TextEdit::singleline(value).desired_width(width));
+                    }
+                });
             });
             ui.add_space(8.0);
 
@@ -564,11 +566,12 @@ impl ScanDialog {
                 0 => "Add".to_owned(),
                 count => format!("Add ({count})"),
             };
-            let (add, close) = footer(ui, env.palette, &label, !to_add.is_empty() && !running);
-            if close {
+            let can_add = !to_add.is_empty() && !running;
+            let footer = footer(ui, env, &label, can_add);
+            if footer.cancel.clicked() {
                 return DialogAction::Close;
             }
-            if add {
+            if footer.accept {
                 if let Some(scan) = self.scanned_with.clone() {
                     return DialogAction::AddCameras {
                         cameras: to_add,
@@ -819,10 +822,10 @@ fn show_confirm_remove(
         ui.set_width(DIALOG_WIDTH - 80.0);
         ui.label(format!("Remove \"{label}\" from the list?"));
         secondary_text(ui, env, "It can be added again later.");
-        let (remove, cancel) = footer(ui, env.palette, "Remove", true);
-        if remove {
+        let footer = footer(ui, env, "Remove", true);
+        if footer.accept {
             DialogAction::RemoveCamera(id.to_owned())
-        } else if cancel {
+        } else if footer.cancel.clicked() {
             DialogAction::Close
         } else {
             DialogAction::None
@@ -882,23 +885,29 @@ pub fn secondary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(text.to_owned()).min_size(egui::vec2(96.0, 32.0))
 }
 
-/// Footer with the primary and cancel buttons, aligned to the right as in
-/// Windows 11 dialogs. Returns (primary clicked, cancel clicked).
-fn footer(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    primary: &str,
-    primary_enabled: bool,
-) -> (bool, bool) {
+/// What the user did in the footer of a dialog.
+struct Footer {
+    /// The primary button was clicked.
+    accept: bool,
+    cancel: egui::Response,
+}
+
+/// Bottom of a dialog: the primary button and Cancel, at the right.
+fn footer(ui: &mut egui::Ui, env: &DialogEnv<'_>, primary: &str, primary_enabled: bool) -> Footer {
     ui.add_space(16.0);
-    let mut clicked = (false, false);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        clicked.1 = ui.add(secondary_button("Cancel")).clicked();
-        clicked.0 = ui
-            .add_enabled(primary_enabled, accent_button(primary, palette))
+    // With its own height: a right-to-left layout otherwise takes all the
+    // height the window could have, which stretches the dialog.
+    let size = egui::vec2(ui.available_width(), FOOTER_HEIGHT);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    let row = ui.allocate_ui_with_layout(size, layout, |ui| {
+        let cancel = ui.add(secondary_button("Cancel"));
+        let accept = ui
+            .add_enabled(primary_enabled, accent_button(primary, env.palette))
             .clicked();
+        Footer { accept, cancel }
     });
-    clicked
+    probe!(env.probe, "dialog:footer", row.response.rect);
+    row.inner
 }
 
 #[cfg(test)]
@@ -976,5 +985,86 @@ mod tests {
         let (edited, _) = editing.validated(std::slice::from_ref(&existing)).unwrap();
         assert_eq!(edited.id, existing.id);
         assert_eq!(edited.name.as_deref(), Some("Garage"));
+    }
+
+    /// Draws `dialog` for one frame with `events` and returns what it asked for.
+    fn frame(
+        ctx: &egui::Context,
+        dialog: &mut Dialog,
+        shared: Option<&Credentials>,
+        probe: &Probe,
+        events: Vec<egui::Event>,
+    ) -> DialogAction {
+        let palette = Palette::new(true, egui::Color32::BLUE);
+        let mut action = DialogAction::None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            let env = DialogEnv {
+                palette: &palette,
+                shared,
+                cameras: &[],
+                probe,
+            };
+            action = dialog.show(ctx, &env);
+        });
+        action
+    }
+
+    /// A few frames without input, as when the dialog just opened.
+    fn open(ctx: &egui::Context, dialog: &mut Dialog, probe: &Probe) {
+        for _ in 0..4 {
+            probe.take();
+            frame(ctx, dialog, None, probe, vec![]);
+        }
+    }
+
+    #[test]
+    fn dialogs_are_as_tall_as_their_content() {
+        let scan = ScanSettings::default();
+        let dialogs = [
+            ("Add camera", Dialog::Camera(CameraForm::new(&scan))),
+            (
+                "Default camera login",
+                Dialog::SharedLogin(LoginForm::new(None)),
+            ),
+            (
+                "Scan the network for cameras",
+                Dialog::Scan(ScanDialog::new(&scan)),
+            ),
+            (
+                "Remove camera",
+                Dialog::ConfirmRemove {
+                    id: "a".to_owned(),
+                    label: "Garage".to_owned(),
+                },
+            ),
+        ];
+        for (title, mut dialog) in dialogs {
+            let ctx = egui::Context::default();
+            let probe = Probe::default();
+            open(&ctx, &mut dialog, &probe);
+            let recorded = probe.take();
+            let (_, footer) = recorded
+                .iter()
+                .find(|(name, _)| name == "dialog:footer")
+                .expect("the footer was drawn");
+            let id = egui::Id::new(("simple_rtsp_viewer_dialog", title.to_owned()));
+            let window = ctx
+                .memory(|memory| memory.area_rect(id))
+                .unwrap_or_else(|| panic!("{title}: the window was not drawn"));
+            let below = window.max.y - footer.max.y;
+            assert!(
+                (0.0..=24.0).contains(&below),
+                "{title}: {below} points of empty space under the buttons"
+            );
+            assert!((footer.height() - FOOTER_HEIGHT).abs() < 0.5, "{title}");
+        }
     }
 }
