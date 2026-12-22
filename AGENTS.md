@@ -16,6 +16,8 @@ Simple RTSP Viewer is a Windows desktop app that shows multiple RTSP cameras in 
 
 - `src/main.rs`: app entry point and wiring.
 - `src/ui.rs`, `src/dialogs.rs`, `src/theme.rs`, `src/grid.rs`, `src/layout.rs`: interface.
+- `src/keys.rs`: keyboard helpers. Use `keys::pressed_once` for shortcuts, so holding a key does not repeat them.
+- `src/logging.rs`: `tracing` setup, console plus a size-limited log file.
 - `src/streaming/`: stream manager, state and frame scaling. `streaming/input.rs` opens every RTSP source (streams, scan, connection test) with FFmpeg allow lists for protocols, formats and codecs: open sources only through it.
 - `src/discovery.rs`: LAN camera discovery.
 - `src/window_mode.rs`, `src/miniplayer.rs`, `src/shell.rs`: window modes (full app, miniplayer, background), the miniplayer's title strip, and the Windows integration (single instance, notification area icon, hiding and placing the window). eframe runs no frame while its window is hidden, so the shell thread shows it again (cloaked) before the app can act on a request.

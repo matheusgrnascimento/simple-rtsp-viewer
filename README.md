@@ -15,7 +15,8 @@ Simple desktop viewer for watching multiple RTSP cameras in a grid. The project 
 - camera reordering by drag and drop;
 - double-click a tile, or click a camera in the sidebar, to enlarge it (double-click, `Esc` or **Back to grid** returns);
 - press 1 to 9 to enlarge the camera at that position; the same number again returns to the grid, another number switches to that camera;
-- scroll over the enlarged camera to zoom in and out around the pointer (the zoom resets when you leave the camera or switch to another);
+- **full screen** (`F11`) with only the video, and [keyboard shortcuts](#keyboard) for the common actions;
+- scroll over the enlarged camera to zoom in and out around the pointer, and drag to move the zoomed picture (the zoom resets when you leave the camera or switch to another);
 - substream (lower resolution) everywhere by default; the enlarged camera has a **Higher resolution** switch in the sidebar to use the main stream;
 - camera sound: the grid is silent, and enlarging a camera plays its audio through the default Windows output device, with mute and volume controls (see [Sound](#sound));
 - frames scaled (bicubic) to their exact on-screen size in physical pixels during decoding and drawn 1:1, with borders and text aligned to the pixel grid at any display scaling, for a sharp picture and interface;
@@ -23,7 +24,7 @@ Simple desktop viewer for watching multiple RTSP cameras in a grid. The project 
 - Windows 11 look: light/dark theme following the system, Windows accent color, Segoe fonts and Mica backdrop;
 - one app per Windows session: opening it again brings the running window to the front;
 - runs in the background with an icon in the notification area, and a **miniplayer** of a chosen camera on right-click (see [Background and miniplayer](#background-and-miniplayer));
-- grid order saved automatically;
+- grid order, volume, sidebar state and window size and position saved automatically;
 - support for cameras with authentication, without exposing credentials in the logs.
 
 ## Requirements
@@ -75,14 +76,17 @@ The bundled FFmpeg build is licensed under the GPL v3; its license is installed 
 
 Cameras are managed from the sidebar (the button at its top collapses it to icons; hover an icon for its name):
 
-- **Add camera**: address, port, main stream and substream paths, and the login (the default one, one for this camera only, or none). The "Test connection" button checks it before saving.
+- **Add camera**: address, port, name, main stream and substream paths, and the login (the default one, one for this camera only, or none). A full address (`rtsp://user:password@192.168.1.10:554/stream1`, as in the camera's manual) pasted in the address field fills the other fields; its login becomes the login of this camera only, unless it is the default one, and the substream is cleared when the path is not the usual one, for you to fill in. The "Test connection" button checks the camera before saving.
 - **Scan network**: probes the RTSP port (554 by default) on every address of the local network, limited to 254 addresses per interface, and opens the video paths (`/stream1` and `/stream2` by default) **without a login**. Cameras that respond are listed with their IP and resolution, and you choose which ones to add. Devices that ask for a login are listed as such, and get the default login only when you click **Test login** (or test them all): in RTSP the device decides how the password is sent, and a device that is not a camera of yours could ask for it in plain text, so test only devices you recognize.
 - **Import**: merges the cameras from a JSON file (format below) into the list.
-- **Refresh**: reconnects every camera, without waiting for the reconnection backoff.
+- **Refresh** (`F5`): reconnects every camera, without waiting for the reconnection backoff.
+- **Full screen** (`F11`): only the video, on the whole screen. `F11` or the context menu of a camera leaves it, and so does `Esc` in the grid.
 - **Default login**: username and password used by the cameras (and by the network scan). They are kept in the Windows Credential Manager as a generic credential of the "Simple RTSP Viewer" service.
-- **Cameras list**: every camera with a status dot (green connected, amber reconnecting, red disconnected), its name and address. Click one to enlarge it (click it again to go back); right-click to edit or remove it. Right-clicking a tile in the grid offers the same.
+- **Cameras list**: every camera with a status dot (green connected, amber connecting, red disconnected or waiting for you to fix something, such as a refused login), its name and address. Click one to enlarge it (click it again to go back); right-click to edit or remove it. Right-clicking a tile in the grid offers the same.
 
-The list is stored in `%APPDATA%\Simple RTSP Viewer\cameras.json`, without any password, already in grid order.
+When a camera has no video, its tile says why: **Login refused**, **Camera not answering** (off, or a wrong address), **Stream path not found**, **Video not supported** or, when a connection drops, **Reconnecting…**. The app keeps trying by itself, up to every 30 seconds; a refused login is repeated much less often (30 seconds, then up to 10 minutes), because cameras lock the login after a few wrong attempts. Changing the login or using **Refresh** tries again at once.
+
+The list is stored in `%APPDATA%\Simple RTSP Viewer\cameras.json`, without any password, already in grid order. The same file keeps the volume, the mute choice, the sidebar state and the size and position of the window for the next time the app opens.
 
 ### Import file
 
@@ -108,6 +112,19 @@ On import, the login embedded in the URLs goes to the Credential Manager: the fi
 
 On the first run, if there is a `cameras.json` in the current folder (the format of the previous version), it is imported automatically, keeping the order from `layout.json`. After that, these two files are no longer used; since the old `cameras.json` has the password in plain text, you should delete it. It is ignored by Git to avoid accidentally committing real addresses and credentials.
 
+## Keyboard
+
+| Key | Action |
+|---|---|
+| `1` to `9` | enlarges the camera at that position; again, returns to the grid |
+| `←` `→` | previous and next camera, while one is enlarged |
+| `Esc` | returns to the grid, or leaves the full screen |
+| `F5` | reconnects every camera |
+| `F11` | enters or leaves the full screen |
+| `Tab`, `Enter` | moves between the controls and the cameras (outlined), and uses the outlined one |
+
+In a dialog, `Enter` is the main button and `Esc` cancels; when removing a camera, `Enter` cancels unless you move to **Remove**.
+
 ## Background and miniplayer
 
 Only one copy of the app runs per Windows session. Opening it again (from the Start menu, a shortcut or the executable) does not start a second one: it shows the window of the one already running.
@@ -128,15 +145,21 @@ The grid never plays sound: the audio packets of every stream are read together 
 The sidebar shows, in the card of the enlarged camera (only if the stream has audio):
 
 - a **mute button**, which also stops decoding the audio while muted;
-- a **volume slider**. Half way (marked with a tick) plays the camera audio at its original level and full volume boosts it by 12 dB, because camera microphones are usually quiet. The mute and volume choices are kept while the app is open, across cameras.
+- a **volume slider**. Half way (marked with a tick) plays the camera audio at its original level and full volume boosts it by 12 dB, because camera microphones are usually quiet. The mute and volume choices are the same for every camera and are remembered between runs.
 
 The accepted audio codecs are the ones cameras use: G.711 (A-law and µ-law), G.726, AAC and Opus. G.711 A-law (8 kHz, mono, what TP-Link Tapo cameras send) is the one tested, with real camera data; the others go through the same path but were not tested. A track in any other codec is treated as no sound.
+
+The sound follows the default Windows output device: when it changes or is unplugged, the app opens the new one. If no output can be opened, the app shows an error once and keeps trying while a camera is enlarged.
+
+## Log
+
+The app logs what it does (connections, failures, crashes) to `%LOCALAPPDATA%\Simple RTSP Viewer\logs\simple-rtsp-viewer.log`. At 2 MB the file becomes `simple-rtsp-viewer.old.log`, replacing the previous one, so the log never takes more than 4 MB. It has the addresses of the cameras but never a login. The `RUST_LOG` environment variable (`debug`, for example) changes the level.
 
 ## Security
 
 Everything a camera sends goes through FFmpeg, so the app opens it with allow lists: only RTSP over TCP (no files or other protocols), only the RTSP demuxer, and only the video codecs of cameras (H.264, HEVC and MJPEG) and the audio codecs above. A stream in any other codec is refused before a decoder is opened for it. Keep the bundled FFmpeg on the latest 7.1.x release.
 
-The setup loads the DLLs it uses only from `System32`, never from the folder it runs in (usually Downloads), where a planted DLL with a system name would otherwise run inside it. If the sound output cannot be opened (no output device, for example), the app shows an error once and the cameras stay silent.
+The setup loads the DLLs it uses only from `System32`, never from the folder it runs in (usually Downloads), where a planted DLL with a system name would otherwise run inside it.
 
 ## Running
 
