@@ -1399,8 +1399,8 @@ impl SimpleRtspViewerApp {
         let id = ui
             .id()
             .with(("enlarged_tile", self.cameras[index].id.as_str()));
-        let response = ui.interact(rect, id, egui::Sense::click());
-        self.zoom_with_scroll(ui, index, rect, &response);
+        let response = ui.interact(rect, id, egui::Sense::click_and_drag());
+        self.zoom_with_pointer(ui, index, rect, &response);
 
         let overlays = self.paint_camera(
             ui,
@@ -1453,27 +1453,37 @@ impl SimpleRtspViewerApp {
         }
     }
 
-    /// Scrolling over the enlarged picture zooms around the pointer. Does
-    /// nothing while a dialog is open.
-    fn zoom_with_scroll(
+    /// Scrolling over the enlarged picture zooms around the pointer, and
+    /// dragging moves the zoomed picture. Does nothing while a dialog is open.
+    fn zoom_with_pointer(
         &mut self,
         ui: &egui::Ui,
         index: usize,
         rect: egui::Rect,
         response: &egui::Response,
     ) {
-        if !ui.is_enabled() || !response.hovered() {
+        let dragged = response.dragged_by(egui::PointerButton::Primary);
+        if !ui.is_enabled() || !(response.hovered() || dragged) {
             return;
         }
         let Some(texture) = self.textures.get(&self.cameras[index].id) else {
             return;
         };
-        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
-            return;
-        };
-        let scroll_y = ui.input(|input| input.smooth_scroll_delta.y);
         let video = pixel::video_rect(rect, texture.size_vec2(), ui.ctx().pixels_per_point());
-        self.zoom.scroll(scroll_y, pointer, video);
+        if dragged {
+            self.zoom.pan(response.drag_delta(), video);
+        } else if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
+            let scroll_y = ui.input(|input| input.smooth_scroll_delta.y);
+            self.zoom.scroll(scroll_y, pointer, video);
+        }
+        // The hand shows that the picture can be moved.
+        if !self.zoom.is_reset() {
+            ui.ctx().set_cursor_icon(if dragged {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+        }
     }
 
     /// Hint on how to go back to the grid, in the top-right corner of the
@@ -2902,6 +2912,69 @@ mod tests {
             app.probe.take();
             press(app, &ctx, &[]);
             assert!(drawn(app).contains("container:sidebar"));
+        });
+    }
+
+    #[test]
+    fn the_wheel_zooms_and_dragging_moves_the_picture() {
+        with_app(three_cameras(), |app| {
+            let ctx = drawable(app);
+            let image = egui::ColorImage::new([640, 360], egui::Color32::GRAY);
+            let texture = ctx.load_texture("test", image, egui::TextureOptions::LINEAR);
+            app.textures.insert("a".to_owned(), texture);
+            app.set_enlarged(Some("a".to_owned()));
+
+            let mut time = 0.0;
+            let mut frame = |app: &mut SimpleRtspViewerApp, events: Vec<egui::Event>| {
+                time += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 760.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    app.ui(ctx);
+                });
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let center = egui::pos2(780.0, 380.0);
+
+            frame(app, vec![egui::Event::PointerMoved(center)]);
+            frame(app, vec![]);
+            frame(
+                app,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 400.0),
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            for _ in 0..10 {
+                frame(app, vec![]);
+            }
+            let zoomed = app.zoom.view();
+            assert!(zoomed.width() < 0.6, "the wheel did not zoom: {zoomed:?}");
+
+            // Dragging to the left shows what is at the right.
+            frame(app, vec![button(center, true)]);
+            for step in 1..=5 {
+                let pos = center - egui::vec2(20.0 * step as f32, 0.0);
+                frame(app, vec![egui::Event::PointerMoved(pos)]);
+            }
+            frame(app, vec![button(center - egui::vec2(100.0, 0.0), false)]);
+            let moved = app.zoom.view();
+            assert!(moved.min.x > zoomed.min.x + 0.01, "{zoomed:?} -> {moved:?}");
+            assert!((moved.width() - zoomed.width()).abs() < 1e-5);
+            assert_eq!(app.enlarged.as_deref(), Some("a"), "a drag is not a click");
         });
     }
 

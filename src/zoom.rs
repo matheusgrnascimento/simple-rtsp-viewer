@@ -1,4 +1,5 @@
-//! Zoom of the enlarged camera: scroll zooms in and out around the pointer.
+//! Zoom of the enlarged camera: scroll zooms in and out around the pointer, and
+//! dragging moves the zoomed picture.
 //!
 //! The zoom is a window over the picture in normalized texture coordinates
 //! (`0..1`). It is never persisted: the app resets it whenever the enlarged
@@ -39,7 +40,6 @@ impl Zoom {
     }
 
     /// Nothing is zoomed.
-    #[cfg(test)]
     pub fn is_reset(&self) -> bool {
         self.scale <= 1.0
     }
@@ -66,6 +66,20 @@ impl Zoom {
         self.scale = scale;
         let max_origin = 1.0 - size;
         let origin = under_pointer - inside * size;
+        self.origin = vec2(
+            origin.x.clamp(0.0, max_origin),
+            origin.y.clamp(0.0, max_origin),
+        );
+    }
+
+    /// Moves the zoomed picture by `delta` points, as if held by the pointer,
+    /// without leaving its edges. `video` is where the whole picture is drawn.
+    pub fn pan(&mut self, delta: Vec2, video: Rect) {
+        if video.width() <= 0.0 || video.height() <= 0.0 {
+            return;
+        }
+        let max_origin = 1.0 - 1.0 / self.scale;
+        let origin = self.origin - delta / video.size() / self.scale;
         self.origin = vec2(
             origin.x.clamp(0.0, max_origin),
             origin.y.clamp(0.0, max_origin),
@@ -130,6 +144,28 @@ mod tests {
         }
         assert!(zoom.is_reset());
         assert_eq!(zoom.view(), full_view());
+    }
+
+    #[test]
+    fn dragging_moves_the_picture_with_the_pointer_and_stops_at_the_edges() {
+        let mut zoom = Zoom::default();
+        // Without zoom there is nothing to move.
+        zoom.pan(vec2(50.0, 50.0), video());
+        assert_eq!(zoom, Zoom::default());
+
+        zoom.scroll(400.0, video().center(), video());
+        let before = zoom.view();
+        // Dragging right by a quarter of the picture shows what was at its left.
+        zoom.pan(vec2(100.0, 0.0), video());
+        let after = zoom.view();
+        assert!((before.min.x - after.min.x - 0.25 * before.width()).abs() < 1e-5);
+        assert_eq!(before.min.y, after.min.y);
+        assert!((before.width() - after.width()).abs() < 1e-6);
+
+        zoom.pan(vec2(10_000.0, -10_000.0), video());
+        let view = zoom.view();
+        assert_eq!(view.min.x, 0.0);
+        assert!((view.max.y - 1.0).abs() < 1e-6);
     }
 
     #[test]
