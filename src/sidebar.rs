@@ -33,6 +33,9 @@ const ROW_GAP: f32 = 4.0;
 /// Hover texts of the actions with a keyboard shortcut.
 const REFRESH_TIP: &str = "Reconnect every camera (F5)";
 const FULL_SCREEN_TIP: &str = "Full screen (F11)";
+const SAVE_PICTURE_TIP: &str = "Save a picture of the video in the Pictures folder (Ctrl+S)";
+const COPY_PICTURE_TIP: &str = "Copy a picture of the video (Ctrl+C)";
+const NO_VIDEO_TIP: &str = "The camera has no live video now";
 
 /// A camera in the list.
 pub struct CameraEntry<'a> {
@@ -61,6 +64,8 @@ pub struct Viewing<'a> {
     /// `Some(on)` when the camera has a substream (so there is a choice);
     /// `on` is whether the main stream is open.
     pub high_resolution: Option<bool>,
+    /// There is live video to take a picture of.
+    pub live: bool,
     /// `Some` when the stream has audio the app can play.
     pub audio: Option<AudioControls>,
 }
@@ -102,6 +107,10 @@ pub enum SidebarAction {
     /// Make the camera the one the miniplayer shows.
     ShowInMiniplayer(String),
     BackToGrid,
+    /// Save a picture of the enlarged camera to a file.
+    SavePicture,
+    /// Copy a picture of the enlarged camera to the clipboard.
+    CopyPicture,
     SetHighResolution(bool),
     SetMuted(bool),
     SetVolume(f32),
@@ -443,6 +452,39 @@ fn viewing_card(
                 });
             }
 
+            ui.add_enabled_ui(viewing.live, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let width = ui.available_width() - widgets::ICON_BUTTON - 4.0;
+                    let save = ui
+                        .allocate_ui(vec2(width, widgets::ICON_BUTTON), |ui| {
+                            widgets::nav_item(ui, skin, theme::ICON_CAMERA, "Save picture", false)
+                        })
+                        .inner
+                        .on_hover_text(SAVE_PICTURE_TIP)
+                        .on_disabled_hover_text(NO_VIDEO_TIP);
+                    probe!(probe, "sidebar:viewing:save-picture", save.rect);
+                    if save.clicked() {
+                        actions.push(SidebarAction::SavePicture);
+                    }
+                    let copy = widgets::icon_button(
+                        ui,
+                        skin,
+                        theme::ICON_COPY,
+                        "C",
+                        widgets::ICON_BUTTON,
+                        false,
+                        false,
+                    )
+                    .on_hover_text(COPY_PICTURE_TIP)
+                    .on_disabled_hover_text(NO_VIDEO_TIP);
+                    probe!(probe, "sidebar:viewing:copy-picture", copy.rect);
+                    if copy.clicked() {
+                        actions.push(SidebarAction::CopyPicture);
+                    }
+                });
+            });
+
             ui.add_space(4.0);
             let back = widgets::button(ui, skin, theme::ICON_BACK_TO_WINDOW, "Back to grid", false);
             probe!(probe, "sidebar:viewing:back", back.rect);
@@ -591,6 +633,34 @@ fn rail(
                         actions.push(SidebarAction::SetMuted(!audio.muted));
                     }
                 }
+
+                ui.add_enabled_ui(viewing.live, |ui| {
+                    for (glyph, fallback, tip, action, _name) in [
+                        (
+                            theme::ICON_CAMERA,
+                            "P",
+                            SAVE_PICTURE_TIP,
+                            SidebarAction::SavePicture,
+                            "sidebar:viewing:save-picture",
+                        ),
+                        (
+                            theme::ICON_COPY,
+                            "C",
+                            COPY_PICTURE_TIP,
+                            SidebarAction::CopyPicture,
+                            "sidebar:viewing:copy-picture",
+                        ),
+                    ] {
+                        let button =
+                            widgets::icon_button(ui, skin, glyph, fallback, size, false, false)
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text(NO_VIDEO_TIP);
+                        probe!(probe, _name, button.rect);
+                        if button.clicked() {
+                            actions.push(action);
+                        }
+                    }
+                });
             }
         });
 }

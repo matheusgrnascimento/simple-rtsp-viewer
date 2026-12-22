@@ -97,6 +97,7 @@ fn give_audio(
             display_size: display_tx,
             audio: audio_tx,
             has_audio: has_audio_rx,
+            pictures: PictureRequests::default(),
         },
     );
     (has_audio_tx, frame_tx)

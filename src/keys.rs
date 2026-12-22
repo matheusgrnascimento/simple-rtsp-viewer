@@ -17,6 +17,30 @@ pub fn pressed_once(ctx: &Context, key: Key) -> bool {
     })
 }
 
+/// Ctrl+S was pressed. Holding it counts once.
+pub fn save_pressed(ctx: &Context) -> bool {
+    ctx.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Key { key: Key::S, pressed: true, repeat: false, modifiers, .. }
+                    if modifiers.command_only()
+            )
+        })
+    })
+}
+
+/// Ctrl+C was pressed to copy something other than text: with text selected in
+/// the interface, the shortcut belongs to it.
+pub fn copy_pressed(ctx: &Context) -> bool {
+    ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Copy))
+    }) && !egui::text_selection::LabelSelectionState::load(ctx).has_selection()
+}
+
 /// Enter was pressed as in "accept this dialog": in a text field or with
 /// nothing focused. On a focused button or option, Enter belongs to it.
 ///

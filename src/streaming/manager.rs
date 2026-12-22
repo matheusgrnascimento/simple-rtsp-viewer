@@ -16,6 +16,7 @@
 //! when processing `RemoveStream`/`Shutdown` (Requirements 3.6, 6.6).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -90,6 +91,34 @@ pub struct StreamChannels {
     /// Whether the stream has an audio track the app can decode. Published
     /// after each connection, for the UI to show the sound controls.
     pub has_audio: watch::Sender<bool>,
+    /// Where the UI asks for a picture of the video.
+    pub pictures: PictureRequests,
+}
+
+/// Request for one picture of a stream at its full size (the frames of
+/// `StreamChannels::frames` are scaled down to the screen), shared by the UI,
+/// which asks, and the `StreamTask`, which answers with the next frame it
+/// decodes. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct PictureRequests(Arc<Mutex<Option<oneshot::Sender<CameraFrame>>>>);
+
+impl PictureRequests {
+    /// Asks for the next frame. The answer never comes (the receiver fails) if
+    /// the stream ends first or if another picture is asked for before it.
+    pub fn ask(&self) -> oneshot::Receiver<CameraFrame> {
+        let (sender, receiver) = oneshot::channel();
+        *self.slot() = Some(sender);
+        receiver
+    }
+
+    /// Takes the pending request, if any.
+    pub fn take(&self) -> Option<oneshot::Sender<CameraFrame>> {
+        self.slot().take()
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<oneshot::Sender<CameraFrame>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Command sent to the `Stream_Manager` orchestrator loop through the internal
@@ -535,9 +564,7 @@ fn decode_stream(
         .and_then(|(_, parameters)| AudioDecoder::new(parameters));
     channels.has_audio.send_replace(audio.is_some());
 
-    // Current pixel converter and the configuration it was created for: source
-    // format and size, output size.
-    let mut scaler: Option<(ScalerConfig, ffmpeg_next::software::scaling::Context)> = None;
+    let mut converter = Converter::default();
     // Decoded frame and, when it is in GPU memory, its copy in system memory.
     // Reused for every frame.
     let mut decoded = ffmpeg_next::util::frame::video::Video::empty();
@@ -640,7 +667,10 @@ fn decode_stream(
             // Channel full: the UI has not shown the previous frame yet. This
             // one is dropped right here, before the GPU download and the RGBA
             // conversion, which are the most expensive work after decoding.
-            if channels.frames.capacity() == 0 {
+            // Unless the user asked for a picture of the video.
+            let picture = channels.pictures.take();
+            let show = channels.frames.capacity() > 0;
+            if !show && picture.is_none() {
                 continue;
             }
 
@@ -655,57 +685,35 @@ fn decode_stream(
                 &decoded
             };
 
+            // The color range comes from the decoded frame: the GPU copy does
+            // not carry that metadata.
+            let color_range = decoded.color_range();
+
+            // A failure only loses the picture (its receiver gets no answer).
+            // With a converter of its own, not to recreate the one of the
+            // frames on screen.
+            if let Some(picture) = picture {
+                match Converter::default().convert(source, color_range, None) {
+                    Ok(image) => drop(picture.send(image)),
+                    Err(err) => {
+                        tracing::warn!(rtsp_url = %safe_url, error = %err, "failed to take a picture of the video");
+                    }
+                }
+                if !show {
+                    continue;
+                }
+            }
+
             // Scales the frame down to the size the UI will show it at during
             // the RGBA conversion: converting and copying a 2560x1440 frame to
             // show it in a 600x340 tile would waste ~94% of the work.
-            let (out_width, out_height) = output_size(
-                source.width(),
-                source.height(),
-                *channels.display_size.borrow(),
-            );
-            // The color range comes from the decoded frame: the GPU copy does
-            // not carry that metadata.
-            let (source_format, full_range) =
-                normalize_source_format(source.format(), decoded.color_range());
-            let config = ScalerConfig {
-                source_format,
-                full_range,
-                source_width: source.width(),
-                source_height: source.height(),
-                out_width,
-                out_height,
-            };
-
-            // Recreates the converter when the configuration changes: the UI
-            // asked for another size (window resized, camera enlarged) or the
-            // camera itself changed resolution.
-            if scaler.as_ref().map(|(current, _)| *current) != Some(config) {
-                match ffmpeg_next::software::scaling::Context::get(
-                    config.source_format,
-                    config.source_width,
-                    config.source_height,
-                    ffmpeg_next::format::Pixel::RGBA,
-                    config.out_width,
-                    config.out_height,
-                    SCALER_FLAGS,
-                ) {
-                    Ok(mut new_scaler) => {
-                        if config.full_range {
-                            set_full_range_source(&mut new_scaler);
-                        }
-                        scaler = Some((config, new_scaler));
-                    }
-                    Err(err) => {
-                        tracing::error!(rtsp_url = %safe_url, error = %err, "failed to create the pixel converter");
-                        return StopReason::Failure(StreamFailure::Interrupted);
-                    }
+            let display = *channels.display_size.borrow();
+            let image = match converter.convert(source, color_range, display) {
+                Ok(image) => image,
+                Err(err) => {
+                    tracing::error!(rtsp_url = %safe_url, error = %err, "failed to convert the frame to RGBA8");
+                    return StopReason::Failure(StreamFailure::Interrupted);
                 }
-            }
-            let (_, scaler_ctx) = scaler.as_mut().expect("converter created right above");
-
-            let Some(image) = scale_into_image(scaler_ctx, source, out_width, out_height) else {
-                tracing::error!(rtsp_url = %safe_url, "failed to convert the frame to RGBA8");
-                return StopReason::Failure(StreamFailure::Interrupted);
             };
 
             // Drop policy for the oldest frame: see the note in this function's docs.
@@ -722,6 +730,60 @@ fn decode_stream(
                 return StopReason::Failure(StreamFailure::Interrupted);
             }
         }
+    }
+}
+
+/// Converts decoded frames to RGBA images, keeping the pixel converter between
+/// frames of the same kind.
+#[derive(Default)]
+struct Converter {
+    /// Current pixel converter and the configuration it was created for: source
+    /// format and size, output size.
+    scaler: Option<(ScalerConfig, ffmpeg_next::software::scaling::Context)>,
+}
+
+impl Converter {
+    /// Converts `frame`, scaled down to fit `display` (`None` keeps its size).
+    fn convert(
+        &mut self,
+        frame: &ffmpeg_next::util::frame::video::Video,
+        color_range: ffmpeg_next::color::Range,
+        display: Option<DisplaySize>,
+    ) -> Result<CameraFrame, ffmpeg_next::Error> {
+        let (out_width, out_height) = output_size(frame.width(), frame.height(), display);
+        let (source_format, full_range) = normalize_source_format(frame.format(), color_range);
+        let config = ScalerConfig {
+            source_format,
+            full_range,
+            source_width: frame.width(),
+            source_height: frame.height(),
+            out_width,
+            out_height,
+        };
+
+        // Recreates the converter when the configuration changes: the UI asked
+        // for another size (window resized, camera enlarged) or the camera
+        // itself changed resolution.
+        let scaler = match &mut self.scaler {
+            Some((current, scaler)) if *current == config => scaler,
+            slot => {
+                let mut scaler = ffmpeg_next::software::scaling::Context::get(
+                    config.source_format,
+                    config.source_width,
+                    config.source_height,
+                    ffmpeg_next::format::Pixel::RGBA,
+                    config.out_width,
+                    config.out_height,
+                    SCALER_FLAGS,
+                )?;
+                if config.full_range {
+                    set_full_range_source(&mut scaler);
+                }
+                &mut slot.insert((config, scaler)).1
+            }
+        };
+        scale_into_image(scaler, frame, out_width, out_height)
+            .ok_or(ffmpeg_next::Error::InvalidData)
     }
 }
 
@@ -879,6 +941,7 @@ mod tests {
             display_size: display_rx,
             audio: audio_rx,
             has_audio: has_audio_tx,
+            pictures: PictureRequests::default(),
         };
         (channels, status_rx, display_tx)
     }
@@ -911,6 +974,41 @@ mod tests {
             .decoder()
             .video()
             .expect("the decoder opens")
+    }
+
+    #[test]
+    fn a_picture_keeps_the_size_of_the_video() {
+        use ffmpeg_next::util::frame::video::Video;
+        let mut frame = Video::new(ffmpeg_next::format::Pixel::YUV420P, 640, 360);
+        for (plane, value) in [(0, 235), (1, 128), (2, 128)] {
+            frame.data_mut(plane).fill(value);
+        }
+        let range = ffmpeg_next::color::Range::MPEG;
+        let on_screen = Some(DisplaySize {
+            width: 160,
+            height: 120,
+        });
+        let mut converter = Converter::default();
+        let shown = converter.convert(&frame, range, on_screen).expect("shown");
+        assert_eq!(shown.size, [160, 90]);
+        let picture = converter.convert(&frame, range, None).expect("picture");
+        assert_eq!(picture.size, [640, 360]);
+        assert_eq!(picture.pixels[0], egui::Color32::WHITE);
+    }
+
+    #[test]
+    fn a_newer_picture_request_replaces_the_pending_one() {
+        let requests = PictureRequests::default();
+        assert!(requests.take().is_none());
+        let mut first = requests.ask();
+        let mut second = requests.ask();
+        let pending = requests.take().expect("a request is pending");
+        assert!(pending
+            .send(CameraFrame::new([1, 1], egui::Color32::RED))
+            .is_ok());
+        assert!(first.try_recv().is_err());
+        assert!(second.try_recv().is_ok());
+        assert!(requests.take().is_none());
     }
 
     #[test]

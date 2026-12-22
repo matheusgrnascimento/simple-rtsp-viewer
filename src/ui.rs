@@ -31,7 +31,7 @@ use crate::probe::Probe;
 use crate::shell::{self, Placement, Shell, Window};
 use crate::sidebar::{self, AudioControls, CameraEntry, SidebarAction, SidebarInput, Viewing};
 use crate::store::{self, CameraLibrary, LibraryWriter, Preferences};
-use crate::streaming::{StreamChannels, StreamManagerHandle};
+use crate::streaming::{PictureRequests, StreamChannels, StreamManagerHandle};
 use crate::theme;
 use crate::widgets;
 use crate::window_mode::{self, Mode, Request, SavedWindow, Step};
@@ -135,6 +135,8 @@ struct ActiveStream {
     audio: watch::Sender<Option<AudioSink>>,
     /// The stream has an audio track the app can decode.
     has_audio: watch::Receiver<bool>,
+    /// Where to ask for a picture of the video at its full size.
+    pictures: PictureRequests,
 }
 
 /// Sound of the enlarged camera: the output device, opened the first time it
@@ -189,6 +191,8 @@ enum BlockAction {
     ShowInMiniplayer,
     /// Asked to enter or leave the full screen, from the context menu.
     FullScreen,
+    /// Asked for a picture of the camera, from the context menu.
+    Picture(PictureUse),
 }
 
 /// How a tile is drawn in this frame.
@@ -427,6 +431,8 @@ pub struct SimpleRtspViewerApp {
     notice: Option<Notice>,
     /// Confirmation toast on screen, if any.
     toast: Option<Toast>,
+    /// Reports of the tasks running outside the UI thread.
+    reports: Reports,
     /// Sound of the enlarged camera.
     audio: AudioState,
     /// Windows 11 look in use.
@@ -550,6 +556,7 @@ impl SimpleRtspViewerApp {
             dialog: None,
             notice: None,
             toast: None,
+            reports: Reports::new(),
             look: Look::new(true),
             window: WindowState::new(),
             preferences_check_at: Instant::now() + PREFERENCES_INTERVAL,
@@ -740,6 +747,7 @@ impl SimpleRtspViewerApp {
         // The new stream of the enlarged camera keeps playing its sound.
         let (audio_tx, audio_rx) = watch::channel(self.current_audio_sink(key));
         let (has_audio_tx, has_audio_rx) = watch::channel(had_audio);
+        let pictures = PictureRequests::default();
         self.stream_manager_handle.add_stream(
             url.clone(),
             StreamChannels {
@@ -749,6 +757,7 @@ impl SimpleRtspViewerApp {
                 display_size: display_rx,
                 audio: audio_rx,
                 has_audio: has_audio_tx,
+                pictures: pictures.clone(),
             },
         );
         self.streams.insert(
@@ -761,6 +770,7 @@ impl SimpleRtspViewerApp {
                 display_size: display_tx,
                 audio: audio_tx,
                 has_audio: has_audio_rx,
+                pictures,
             },
         );
     }
@@ -909,6 +919,7 @@ impl SimpleRtspViewerApp {
     ///
     /// - 1 to 9: enlarge the camera at that position in the grid;
     /// - left and right: the previous and the next camera, with one enlarged;
+    /// - Ctrl+S and Ctrl+C: save and copy a picture of the enlarged camera;
     /// - F5: reconnect the cameras;
     /// - F11: enter or leave the full screen, which Esc also leaves (with a
     ///   camera enlarged, Esc goes back to the grid first).
@@ -941,6 +952,12 @@ impl SimpleRtspViewerApp {
             if keys::pressed_once(ctx, egui::Key::ArrowRight) {
                 self.step_enlarged(1);
             }
+        }
+        if keys::save_pressed(ctx) {
+            self.picture_of_enlarged(PictureUse::Save);
+        }
+        if keys::copy_pressed(ctx) {
+            self.picture_of_enlarged(PictureUse::Copy);
         }
         if keys::pressed_once(ctx, egui::Key::F5) {
             self.run_command(Command::Refresh);
@@ -1123,6 +1140,7 @@ impl SimpleRtspViewerApp {
                 }
             ),
             high_resolution: has_substream.then_some(self.high_resolution),
+            live: self.has_live_video(&camera.id),
             audio: has_audio.then_some(AudioControls {
                 muted: self.audio.muted,
                 volume: self.audio.volume,
@@ -1157,6 +1175,8 @@ impl SimpleRtspViewerApp {
                 self.dialog = Some(Dialog::ConfirmRemove { id, label });
             }
             SidebarAction::BackToGrid => self.set_enlarged(None),
+            SidebarAction::SavePicture => self.picture_of_enlarged(PictureUse::Save),
+            SidebarAction::CopyPicture => self.picture_of_enlarged(PictureUse::Copy),
             SidebarAction::SetHighResolution(high) => self.set_high_resolution(high),
             SidebarAction::SetMuted(muted) => self.set_muted(muted),
             SidebarAction::SetVolume(volume) => self.set_volume(volume),
@@ -1239,6 +1259,7 @@ impl SimpleRtspViewerApp {
             BlockAction::Edit => self.open_edit_dialog(&id),
             BlockAction::ShowInMiniplayer => self.set_miniplayer_camera(id),
             BlockAction::FullScreen => self.run_command(Command::FullScreen),
+            BlockAction::Picture(picture_use) => self.take_picture(&id, picture_use),
             BlockAction::Remove => {
                 let label = self.camera_label(&id);
                 self.dialog = Some(Dialog::ConfirmRemove { id, label });
@@ -1317,6 +1338,10 @@ impl SimpleRtspViewerApp {
                 menu_action = Some(BlockAction::FullScreen);
             }
             ui.separator();
+            if let Some(picture_use) = self.picture_items(ui, index, false) {
+                menu_action = Some(BlockAction::Picture(picture_use));
+            }
+            ui.separator();
             if ui.button("Remove…").clicked() {
                 menu_action = Some(BlockAction::Remove);
                 ui.close_menu();
@@ -1354,6 +1379,36 @@ impl SimpleRtspViewerApp {
             .clicked();
         if clicked {
             ui.close_menu();
+        }
+        clicked
+    }
+
+    /// The context menu items that take a picture of camera `index`, with their
+    /// shortcuts when they apply to it (`shortcuts`). Returns the one that was
+    /// clicked, closing the menu.
+    fn picture_items(
+        &self,
+        ui: &mut egui::Ui,
+        index: usize,
+        shortcuts: bool,
+    ) -> Option<PictureUse> {
+        let live = self.has_live_video(&self.cameras[index].id);
+        let mut clicked = None;
+        for (label, shortcut, picture_use) in [
+            ("Save picture", "Ctrl+S", PictureUse::Save),
+            ("Copy picture", "Ctrl+C", PictureUse::Copy),
+        ] {
+            let mut item = egui::Button::new(label);
+            if shortcuts {
+                item = item.shortcut_text(shortcut);
+            }
+            let response = ui
+                .add_enabled(live, item)
+                .on_disabled_hover_text("The camera has no live video now");
+            if response.clicked() {
+                clicked = Some(picture_use);
+                ui.close_menu();
+            }
         }
         clicked
     }
@@ -1442,6 +1497,7 @@ impl SimpleRtspViewerApp {
 
         let mut back = response.double_clicked() || clicked_by_key(&response);
         let mut full_screen = false;
+        let mut picture = None;
         response.context_menu(|ui| {
             ui.set_min_width(160.0);
             if ui
@@ -1452,9 +1508,15 @@ impl SimpleRtspViewerApp {
                 ui.close_menu();
             }
             full_screen = self.full_screen_item(ui);
+            ui.separator();
+            picture = self.picture_items(ui, index, true);
         });
         if full_screen {
             self.run_command(Command::FullScreen);
+        }
+        if let Some(picture_use) = picture {
+            let id = self.cameras[index].id.clone();
+            self.take_picture(&id, picture_use);
         }
 
         // With a dialog open the area is inactive and Esc belongs to the
@@ -2644,6 +2706,7 @@ impl SimpleRtspViewerApp {
         let received_update = self.drain_camera_events(ctx);
         self.recover_audio(Instant::now());
         self.remember_preferences(Instant::now());
+        self.show_reports();
         if self.window.mode == Mode::Mini {
             self.draw_miniplayer(ctx);
             return received_update;
@@ -2687,6 +2750,9 @@ impl SimpleRtspViewerApp {
         }
     }
 }
+
+mod tasks;
+use tasks::{PictureUse, Reports};
 
 #[cfg(test)]
 mod layout_tests;
@@ -2737,11 +2803,16 @@ mod tests {
         let mut app = SimpleRtspViewerApp::new(library, handle.clone());
         // Never open the real audio device in tests.
         app.audio.open = || Ok(AudioOutput::detached(48_000));
-        test(&mut app);
+        // Also stops the streams when the test fails: dropping the runtime
+        // waits for them, so the failure would hang the whole suite.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&mut app)));
         drop(app);
         runtime.block_on(handle.shutdown());
         drop(guard);
         runtime.shutdown_timeout(Duration::from_secs(2));
+        if let Err(failure) = result {
+            std::panic::resume_unwind(failure);
+        }
     }
 
     #[test]
@@ -3052,6 +3123,90 @@ mod tests {
             assert!(moved.min.x > zoomed.min.x + 0.01, "{zoomed:?} -> {moved:?}");
             assert!((moved.width() - zoomed.width()).abs() < 1e-5);
             assert_eq!(app.enlarged.as_deref(), Some("a"), "a drag is not a click");
+        });
+    }
+
+    /// Gives camera `id` live video, from a stream with no camera behind.
+    /// Returns where the pictures of it are asked for.
+    fn go_live(app: &mut SimpleRtspViewerApp, ctx: &egui::Context, id: &str) -> PictureRequests {
+        let image = egui::ColorImage::new([640, 360], egui::Color32::GRAY);
+        let texture = ctx.load_texture("test", image, egui::TextureOptions::LINEAR);
+        app.textures.insert(id.to_owned(), texture);
+        app.statuses
+            .insert(id.to_owned(), ConnectionStatus::Connected);
+        let pictures = PictureRequests::default();
+        // The senders are dropped: the receivers keep the last value.
+        app.streams.insert(
+            id.to_owned(),
+            ActiveStream {
+                url: format!("rtsp://127.0.0.1:1/main-{id}"),
+                frames: mpsc::channel(1).1,
+                status: watch::channel(ConnectionStatus::Connected).1,
+                failure: watch::channel(None).1,
+                display_size: watch::channel(None).0,
+                audio: watch::channel(None).0,
+                has_audio: watch::channel(false).1,
+                pictures: pictures.clone(),
+            },
+        );
+        pictures
+    }
+
+    #[test]
+    fn a_picture_is_asked_of_the_enlarged_camera_only() {
+        with_app(three_cameras(), |app| {
+            let ctx = drawable(app);
+            let pictures = go_live(app, &ctx, "a");
+            let ctrl_s = |down: bool| egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: down,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            };
+            let frame = |app: &mut SimpleRtspViewerApp, event: egui::Event| {
+                let input = egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    app.ui(ctx);
+                });
+            };
+
+            // The answers are never sent: a picture would reach the Pictures
+            // folder or the clipboard of who runs the tests.
+            frame(app, ctrl_s(true));
+            frame(app, ctrl_s(false));
+            assert!(pictures.take().is_none(), "no camera is enlarged");
+            app.set_enlarged(Some("a".to_owned()));
+            frame(app, ctrl_s(true));
+            assert!(pictures.take().is_some());
+            // Holding the keys does not take one picture after another.
+            frame(app, ctrl_s(true));
+            assert!(pictures.take().is_none());
+            frame(app, ctrl_s(false));
+            frame(app, egui::Event::Copy);
+            assert!(pictures.take().is_some());
+            assert!(app.notice.is_none());
+
+            // Without live video there is nothing to save: the user is told.
+            app.set_enlarged(Some("b".to_owned()));
+            frame(app, ctrl_s(true));
+            assert!(app.notice.is_some());
+        });
+    }
+
+    #[test]
+    fn finished_tasks_tell_the_user() {
+        with_app(three_cameras(), |app| {
+            app.reports.send(Ok("saved".to_owned()));
+            app.show_reports();
+            assert_eq!(app.toast.as_ref().expect("a toast").text, "saved");
+            assert!(app.notice.is_none());
+            app.reports.send(Err("disk full".to_owned()));
+            app.show_reports();
+            assert_eq!(app.notice.as_ref().expect("a notice").text, "disk full");
         });
     }
 

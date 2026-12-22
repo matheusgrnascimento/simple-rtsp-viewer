@@ -20,6 +20,7 @@ mod pixel;
 mod rtsp_url;
 mod shell;
 mod sidebar;
+mod snapshot;
 mod store;
 mod streaming;
 mod theme;

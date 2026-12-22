@@ -8,4 +8,4 @@ mod state;
 #[cfg(test)]
 pub mod test_device;
 
-pub use manager::{StreamChannels, StreamManagerHandle};
+pub use manager::{PictureRequests, StreamChannels, StreamManagerHandle};

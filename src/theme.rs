@@ -38,6 +38,8 @@ pub const ICON_VOLUME: &str = "\u{E767}";
 pub const ICON_MUTE: &str = "\u{E74F}";
 pub const ICON_OPEN: &str = "\u{E8A7}";
 pub const ICON_POWER: &str = "\u{E7E8}";
+pub const ICON_CAMERA: &str = "\u{E722}";
+pub const ICON_COPY: &str = "\u{E8C8}";
 
 /// Semibold font family, used in titles.
 const SEMIBOLD: &str = "semibold";
