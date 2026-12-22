@@ -53,6 +53,20 @@ pub fn parse(url: &str) -> Option<RtspUrl> {
     })
 }
 
+/// Parses what the user typed or pasted as a camera address when it says more
+/// than the host: a full `rtsp://` URL, or a host with a port, a path or a
+/// login. `None` for a plain host and for anything that is not RTSP.
+pub fn parse_address(text: &str) -> Option<RtspUrl> {
+    let text = text.trim();
+    let rest = match text.find("://") {
+        Some(end) if text[..end].eq_ignore_ascii_case("rtsp") => &text[end + 3..],
+        Some(_) => return None,
+        None if text.contains([':', '/', '@']) => text,
+        None => return None,
+    };
+    parse(&format!("rtsp://{rest}"))
+}
+
 /// Builds the RTSP URL with the given login (or without a login, with `None`).
 pub fn build(host: &str, port: u16, path: &str, credentials: Option<&Credentials>) -> String {
     let login = credentials
@@ -81,6 +95,8 @@ pub fn is_valid_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn login(username: &str, password: &str) -> Credentials {
@@ -147,6 +163,48 @@ mod tests {
         assert_eq!(parsed.port, 554);
         assert_eq!(parsed.path, "/stream1");
         assert_eq!(parsed.credentials, Some(login("u", "p")));
+    }
+
+    #[test]
+    fn an_address_may_be_a_full_url_or_a_host_with_more() {
+        let url = parse_address(" RTSP://admin:secret@192.168.1.10:8554/live ").unwrap();
+        assert_eq!(url.credentials, Some(login("admin", "secret")));
+        assert_eq!((url.host.as_str(), url.port), ("192.168.1.10", 8554));
+        assert_eq!(url.path, "/live");
+
+        let url = parse_address("192.168.1.10:8554").unwrap();
+        assert_eq!((url.host.as_str(), url.port), ("192.168.1.10", 8554));
+        assert_eq!(url.path, "/");
+
+        // A plain host has nothing to split, and other protocols are not RTSP.
+        assert_eq!(parse_address("192.168.1.10"), None);
+        assert_eq!(parse_address("garage.local"), None);
+        assert_eq!(parse_address("http://192.168.1.10/live"), None);
+        assert_eq!(parse_address("rtsp://"), None);
+    }
+
+    proptest! {
+        /// Any URL the app builds is split back into the same parts.
+        #[test]
+        fn a_pasted_url_gives_back_its_parts(
+            host in "[a-z0-9][a-z0-9.-]{0,20}",
+            port in 1u16..,
+            path in "/[a-zA-Z0-9/_?=&.-]{0,30}",
+            login in proptest::option::of(("[a-zA-Z0-9]{1,10}", "[a-zA-Z0-9@!#$%]{0,12}")),
+        ) {
+            let login = login.map(|(username, password)| Credentials { username, password });
+            let parsed = parse_address(&build(&host, port, &path, login.as_ref())).unwrap();
+            prop_assert_eq!(parsed.host, host);
+            prop_assert_eq!(parsed.port, port);
+            prop_assert_eq!(parsed.path, path);
+            prop_assert_eq!(parsed.credentials, login);
+        }
+
+        /// Whatever is typed never panics.
+        #[test]
+        fn any_text_is_accepted_as_an_address_or_refused(text in ".{0,60}") {
+            let _ = parse_address(&text);
+        }
     }
 
     #[test]

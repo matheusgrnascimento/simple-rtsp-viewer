@@ -145,9 +145,7 @@ impl CameraForm {
         }
         let host = self.host.trim();
         if !rtsp_url::is_valid_host(host) {
-            return Err(
-                "Enter the camera's IP or name (only letters, digits, \".\" and \"-\").".to_owned(),
-            );
+            return Err("Enter the camera's IP, its name or its full rtsp:// address.".to_owned());
         }
         let port: u16 = self
             .port
@@ -196,7 +194,33 @@ impl CameraForm {
         Ok((camera, own))
     }
 
+    /// Splits a full `rtsp://` address in the address field (what cameras'
+    /// manuals give) into the fields of the form. A login in it becomes this
+    /// camera's own login, unless it is the default one.
+    fn split_address(&mut self, shared: Option<&Credentials>) {
+        let Some(url) = rtsp_url::parse_address(&self.host) else {
+            return;
+        };
+        self.host = url.host;
+        self.port = url.port.to_string();
+        if url.path.len() > 1 && url.path != rtsp_url::normalize_path(&self.main_path) {
+            self.main_path = url.path;
+            // The substream path was the pair of the other main path.
+            self.sub_path.clear();
+        }
+        match url.credentials {
+            Some(login) if shared == Some(&login) => self.auth = CameraAuth::Shared,
+            Some(login) => {
+                self.auth = CameraAuth::Own;
+                self.own_username = login.username;
+                self.own_password = login.password;
+            }
+            None => {}
+        }
+    }
+
     fn start_test(&mut self, ctx: &egui::Context, env: &DialogEnv<'_>) {
+        self.split_address(env.shared);
         let (camera, own) = match self.validated(env.cameras) {
             Ok(valid) => valid,
             Err(err) => {
@@ -235,8 +259,18 @@ impl CameraForm {
                 .spacing([12.0, 10.0])
                 .show(ui, |ui| {
                     ui.label("Address");
-                    let address = text_field(ui, &mut self.host, "IP or name, e.g. 192.168.50.124");
+                    let address = text_field(ui, &mut self.host, "IP, name or rtsp:// address");
                     focus_once(&address, &mut self.focus_first);
+                    let pasted = address.changed()
+                        && ui.input(|input| {
+                            input
+                                .events
+                                .iter()
+                                .any(|event| matches!(event, egui::Event::Paste(_)))
+                        });
+                    if pasted || address.lost_focus() {
+                        self.split_address(env.shared);
+                    }
                     ui.end_row();
 
                     ui.label("Name");
@@ -325,6 +359,7 @@ impl CameraForm {
                 return DialogAction::Close;
             }
             if footer.accept || enter {
+                self.split_address(env.shared);
                 match self.validated(env.cameras) {
                     Ok((camera, own)) => return DialogAction::SaveCamera { camera, own },
                     Err(err) => self.error = Some(err),
@@ -1139,5 +1174,60 @@ mod tests {
         let enter = vec![keys::press(egui::Key::Enter)];
         let action = frame(&ctx, &mut dialog, None, &probe, enter);
         assert!(matches!(action, DialogAction::Close));
+    }
+
+    #[test]
+    fn a_pasted_address_fills_the_form_at_once() {
+        let ctx = egui::Context::default();
+        let probe = Probe::default();
+        let mut dialog = Dialog::Camera(CameraForm::new(&ScanSettings::default()));
+        open(&ctx, &mut dialog, &probe);
+        let url = "rtsp://admin:secret@192.0.2.7:8554/Streaming/Channels/101";
+        let paste = vec![egui::Event::Paste(url.to_owned())];
+        frame(&ctx, &mut dialog, None, &probe, paste);
+
+        let form = camera_form(&dialog);
+        assert_eq!(form.host, "192.0.2.7");
+        assert_eq!(form.port, "8554");
+        assert_eq!(form.main_path, "/Streaming/Channels/101");
+        // The default substream belongs to other cameras.
+        assert_eq!(form.sub_path, "");
+        assert_eq!(form.auth, CameraAuth::Own);
+        assert_eq!(form.own_username, "admin");
+        assert_eq!(form.own_password, "secret");
+    }
+
+    #[test]
+    fn splitting_an_address_keeps_what_it_does_not_say() {
+        let shared = Credentials {
+            username: "admin".to_owned(),
+            password: "secret".to_owned(),
+        };
+        // The default login and the usual path: only the host changes.
+        let mut known = form();
+        known.host = "rtsp://admin:secret@192.0.2.7/stream1".to_owned();
+        known.split_address(Some(&shared));
+        assert_eq!(known.host, "192.0.2.7");
+        assert_eq!(known.auth, CameraAuth::Shared);
+        assert_eq!(known.own_password, "");
+        assert_eq!(known.sub_path, "/stream2");
+
+        // Only a port after the host.
+        let mut port = form();
+        port.host = "192.0.2.7:8554".to_owned();
+        port.split_address(None);
+        assert_eq!(
+            (port.host.as_str(), port.port.as_str()),
+            ("192.0.2.7", "8554")
+        );
+        assert_eq!(port.main_path, "/stream1");
+        assert_eq!(port.auth, CameraAuth::Shared);
+
+        // Another protocol stays in the field, and is refused when saving.
+        let mut http = form();
+        http.host = "http://192.0.2.7/video".to_owned();
+        http.split_address(None);
+        assert_eq!(http.host, "http://192.0.2.7/video");
+        assert!(http.validated(&[]).is_err());
     }
 }
