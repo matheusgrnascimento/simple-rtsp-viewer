@@ -24,7 +24,7 @@ use crate::dialogs::{CameraForm, Dialog, DialogAction, DialogEnv, LoginForm, Sca
 use crate::grid;
 use crate::import;
 use crate::keys;
-use crate::miniplayer::{self, HeaderAction};
+use crate::miniplayer::{self, HeaderAction, MenuAction};
 use crate::model::{Camera, CameraFrame, Connection, ConnectionStatus, DisplaySize, StreamFailure};
 use crate::pixel::{self, border_rect, hairline_stroke, snap_pos, snap_rect};
 use crate::probe::Probe;
@@ -2570,7 +2570,7 @@ impl SimpleRtspViewerApp {
             shell.notify(
                 "Simple RTSP Viewer is still running",
                 "Click its icon to open it again, or right-click it for the miniplayer. \
-                 To close the app, use Quit in the sidebar.",
+                 To close the app, right-click the miniplayer or use Quit in the sidebar.",
             );
         }
         self.library.data.background_notice_shown = true;
@@ -2614,7 +2614,8 @@ impl SimpleRtspViewerApp {
                 palette: &self.look.palette,
                 icons: self.look.icons,
             };
-            header_actions = miniplayer::header(
+            let strip;
+            (header_actions, strip) = miniplayer::header(
                 ui,
                 &skin,
                 header,
@@ -2624,9 +2625,22 @@ impl SimpleRtspViewerApp {
                 &self.probe,
             );
 
-            let Some(index) = priority else {
-                return;
+            // Right-click, anywhere: another camera for the miniplayer, opening
+            // the app and closing it.
+            let choices: Vec<(&str, String)> = self
+                .cameras
+                .iter()
+                .map(|camera| (camera.id.as_str(), self.camera_label(&camera.id)))
+                .collect();
+            let current = priority.map(|index| self.cameras[index].id.as_str());
+            let mut menu = |target: &egui::Response| {
+                target.context_menu(|ui| {
+                    if let Some(action) = miniplayer::menu(ui, &choices, current, &self.probe) {
+                        chosen = Some(action);
+                    }
+                });
             };
+            menu(&strip);
             if video.width() <= 0.0 || video.height() <= 0.0 {
                 return;
             }
@@ -2635,12 +2649,16 @@ impl SimpleRtspViewerApp {
                 ui.id().with("mini_video"),
                 egui::Sense::click_and_drag(),
             );
-            if response.drag_started() {
+            if response.drag_started_by(egui::PointerButton::Primary) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
             if response.double_clicked() {
                 header_actions.push(HeaderAction::OpenApp);
             }
+            menu(&response);
+            let Some(index) = priority else {
+                return;
+            };
             // The name is already in the strip: the tile shows only the status.
             let camera = &self.cameras[index];
             self.paint_tile(
@@ -2658,28 +2676,13 @@ impl SimpleRtspViewerApp {
             );
             self.report_display_size(&camera.id, video.size(), ppp);
             probe!(self.probe, "mini:video", video);
-
-            // Right-click: choose another camera for the miniplayer.
-            let current = self.cameras[index].id.clone();
-            response.context_menu(|ui| {
-                ui.set_min_width(180.0);
-                ui.label("Show in the miniplayer");
-                ui.separator();
-                for camera in &self.cameras {
-                    let name = camera
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| self.camera_label(&camera.id));
-                    if ui.radio(camera.id == current, name).clicked() {
-                        chosen = Some(camera.id.clone());
-                        ui.close_menu();
-                    }
-                }
-            });
         });
 
-        if let Some(id) = chosen {
-            self.set_miniplayer_camera(id);
+        match chosen {
+            Some(MenuAction::Show(id)) => self.set_miniplayer_camera(id),
+            Some(MenuAction::OpenApp) => self.window.pending.push_back(Request::ShowFull),
+            Some(MenuAction::Quit) => self.window.pending.push_back(Request::Quit),
+            None => {}
         }
         for action in header_actions {
             self.window.pending.push_back(match action {

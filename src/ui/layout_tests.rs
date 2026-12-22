@@ -692,6 +692,69 @@ fn miniplayer_layout_has_no_overlaps() {
     runtime.shutdown_timeout(Duration::from_secs(1));
 }
 
+/// The miniplayer's context menu opens from the video and from the strip, and
+/// its last items stay inside the small window, whatever the number of cameras.
+#[test]
+fn the_miniplayer_menu_opens_and_closes_the_app() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _guard = runtime.enter();
+    let window: Vec2 = crate::window_mode::mini_window_size().into();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), window);
+    let on_video = pos2(20.0, 60.0);
+    let on_strip = pos2(60.0, 10.0);
+    for (count, target) in [(0, on_video), (0, on_strip), (3, on_strip), (64, on_video)] {
+        for (item, request) in [
+            ("mini:menu:open", Request::ShowFull),
+            ("mini:menu:quit", Request::Quit),
+        ] {
+            let context = format!("{count} cameras, {item}");
+            let mut app = app_with_cameras(count, 1);
+            app.window.mode = Mode::Mini;
+            let ctx = themed_context(&mut app, true);
+            let frame = |app: &mut SimpleRtspViewerApp, events: Vec<egui::Event>| {
+                app.probe.take();
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    app.ui(ctx);
+                });
+            };
+            let click = |pos, button| {
+                [true, false].map(|pressed| egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                })
+            };
+            let click_at = |app: &mut SimpleRtspViewerApp, pos, button| {
+                frame(app, vec![egui::Event::PointerMoved(pos)]);
+                for event in click(pos, button) {
+                    frame(app, vec![event]);
+                }
+                for _ in 0..3 {
+                    frame(app, vec![]);
+                }
+            };
+            click_at(&mut app, target, egui::PointerButton::Secondary);
+            let rects = app.probe.take();
+            let rect =
+                *named(&rects, item).unwrap_or_else(|| panic!("{context}: the menu did not open"));
+            assert!(
+                within(rect, screen),
+                "{context}: {rect:?} leaves the window"
+            );
+            click_at(&mut app, rect.center(), egui::PointerButton::Primary);
+            assert_eq!(app.window.pending.pop_front(), Some(request), "{context}");
+        }
+    }
+    drop(_guard);
+    runtime.shutdown_timeout(Duration::from_secs(1));
+}
+
 /// Manual benchmark: the cost of one frame of the interface (building it and
 /// tessellating it into triangles), with 5 and 64 cameras, in the grid and
 /// enlarged. Run with:

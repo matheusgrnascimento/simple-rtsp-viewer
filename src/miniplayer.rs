@@ -1,10 +1,11 @@
 //! The miniplayer's title strip: the priority camera's status and name, and the
 //! buttons to open the full app and to close the miniplayer. The window has no
-//! Windows title bar in this mode, so the strip also moves it when dragged.
+//! Windows title bar in this mode, so the strip also moves it when dragged. Also
+//! the context menu of the whole miniplayer.
 //!
 //! The video below the strip is painted by the app, like a grid tile.
 
-use egui::{pos2, vec2, FontId, Rect, Sense, Ui};
+use egui::{pos2, vec2, FontId, PointerButton, Rect, Response, ScrollArea, Sense, Ui};
 
 use crate::model::Connection;
 use crate::pixel::{snap_pos, snap_rect};
@@ -26,15 +27,75 @@ pub enum HeaderAction {
     Hide,
 }
 
-/// Draws the strip in `rect` and returns what the user did. `camera` is the
-/// priority camera's name and status, `None` when there is no camera.
+/// What the user chose in the miniplayer's context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuAction {
+    /// Show this camera (its `id`).
+    Show(String),
+    /// Open the full app (the miniplayer closes).
+    OpenApp,
+    /// Close the app for real.
+    Quit,
+}
+
+/// Height the menu needs besides the list of cameras, in points.
+const MENU_FIXED_HEIGHT: f32 = 132.0;
+/// Smallest height of the list of cameras in the menu, in points.
+const MENU_MIN_LIST_HEIGHT: f32 = 48.0;
+
+/// The context menu of the miniplayer: the cameras it can show, as `(id,
+/// name)`, and the same as the notification area icon of other apps offers:
+/// opening the app and closing it. The list scrolls when it is long, because the
+/// menu cannot be taller than this small window.
+pub fn menu(
+    ui: &mut Ui,
+    cameras: &[(&str, String)],
+    current: Option<&str>,
+    _probe: &Probe,
+) -> Option<MenuAction> {
+    ui.set_min_width(200.0);
+    let mut chosen = None;
+    if !cameras.is_empty() {
+        let height = ui.ctx().screen_rect().height() - MENU_FIXED_HEIGHT;
+        ui.weak("Show in the miniplayer");
+        ScrollArea::vertical()
+            .max_height(height.max(MENU_MIN_LIST_HEIGHT))
+            .show(ui, |ui| {
+                for (id, name) in cameras {
+                    let camera = ui.radio(current == Some(*id), name);
+                    if camera.clicked() {
+                        chosen = Some(MenuAction::Show((*id).to_owned()));
+                    }
+                }
+            });
+        ui.separator();
+    }
+    let open = ui.button("Open Simple RTSP Viewer");
+    probe!(_probe, "mini:menu:open", open.rect);
+    if open.clicked() {
+        chosen = Some(MenuAction::OpenApp);
+    }
+    let quit = ui.button("Quit");
+    probe!(_probe, "mini:menu:quit", quit.rect);
+    if quit.clicked() {
+        chosen = Some(MenuAction::Quit);
+    }
+    if chosen.is_some() {
+        ui.close_menu();
+    }
+    chosen
+}
+
+/// Draws the strip in `rect`. Returns what the user did and the strip itself,
+/// for its context menu. `camera` is the priority camera's name and status,
+/// `None` when there is no camera.
 pub fn header(
     ui: &mut Ui,
     skin: &Skin<'_>,
     rect: Rect,
     camera: Option<(&str, Connection)>,
     probe: &Probe,
-) -> Vec<HeaderAction> {
+) -> (Vec<HeaderAction>, Response) {
     let ppp = ui.ctx().pixels_per_point();
     let rect = snap_rect(rect, ppp);
     probe!(probe, "mini:header", rect);
@@ -42,8 +103,12 @@ pub fn header(
 
     // Dragging the strip (anywhere but the buttons, which take the clicks)
     // moves the window.
-    let drag = ui.interact(rect, ui.id().with("mini_header_drag"), Sense::drag());
-    if drag.drag_started() {
+    let strip = ui.interact(
+        rect,
+        ui.id().with("mini_header_drag"),
+        Sense::click_and_drag(),
+    );
+    if strip.drag_started_by(PointerButton::Primary) {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
 
@@ -112,5 +177,5 @@ pub fn header(
     probe!(probe, "mini:name", text_rect);
     widgets::paint_text_left(ui, galley, text_left, rect.center().y, palette.text);
 
-    actions
+    (actions, strip)
 }
