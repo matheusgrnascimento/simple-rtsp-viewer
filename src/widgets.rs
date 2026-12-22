@@ -11,6 +11,7 @@ use std::sync::Arc;
 use egui::epaint::text::{LayoutJob, TextWrapping};
 use egui::{pos2, vec2, Color32, CursorIcon, FontId, Galley, Pos2, Rect, Response, Sense, Ui};
 
+use crate::model::{Connection, ConnectionStatus};
 use crate::pixel::{border_rect, hairline_stroke, snap, snap_pos, snap_rect};
 use crate::theme::{self, Palette};
 
@@ -454,21 +455,12 @@ pub fn divider(ui: &mut Ui, skin: &Skin<'_>) {
     ui.add_space(8.0);
 }
 
-/// Connection status color of a camera.
-pub fn status_color(status: crate::model::ConnectionStatus) -> Color32 {
-    match status {
-        crate::model::ConnectionStatus::Connected => theme::SUCCESS,
-        crate::model::ConnectionStatus::Reconnecting => theme::CAUTION,
-        crate::model::ConnectionStatus::Disconnected => theme::CRITICAL,
-    }
-}
-
-/// Short word for a connection status (tooltips).
-pub fn status_word(status: crate::model::ConnectionStatus) -> &'static str {
-    match status {
-        crate::model::ConnectionStatus::Connected => "Connected",
-        crate::model::ConnectionStatus::Reconnecting => "Reconnecting",
-        crate::model::ConnectionStatus::Disconnected => "Disconnected",
+/// Color of a camera's status dot.
+pub fn status_color(connection: Connection) -> Color32 {
+    match connection.status {
+        ConnectionStatus::Connected => theme::SUCCESS,
+        ConnectionStatus::Reconnecting => theme::CAUTION,
+        ConnectionStatus::Disconnected => theme::CRITICAL,
     }
 }
 
@@ -476,7 +468,7 @@ pub fn status_word(status: crate::model::ConnectionStatus) -> &'static str {
 pub fn camera_row(
     ui: &mut Ui,
     skin: &Skin<'_>,
-    status: crate::model::ConnectionStatus,
+    connection: Connection,
     name: &str,
     address: &str,
     selected: bool,
@@ -493,7 +485,8 @@ pub fn camera_row(
         }
 
         let dot = snap_pos(pos2(rect.left() + 24.0, rect.center().y), ppp);
-        ui.painter().circle_filled(dot, 5.0, status_color(status));
+        ui.painter()
+            .circle_filled(dot, 5.0, status_color(connection));
 
         let text_left = rect.left() + 44.0;
         let max_width = rect.right() - PADDING - text_left;
@@ -524,14 +517,14 @@ pub fn camera_row(
             palette.text_secondary,
         );
     }
-    pointer(response).on_hover_text(format!("{name}\n{address} · {}", status_word(status)))
+    pointer(response).on_hover_text(format!("{name}\n{address} · {}", connection.label()))
 }
 
 /// Rail button for a camera: its number with a status dot in the corner.
 pub fn camera_chip(
     ui: &mut Ui,
     skin: &Skin<'_>,
-    status: crate::model::ConnectionStatus,
+    connection: Connection,
     number: usize,
     selected: bool,
 ) -> Response {
@@ -558,7 +551,7 @@ pub fn camera_chip(
         ui.painter().circle_filled(
             snap_pos(pos2(rect.right() - 8.0, rect.top() + 8.0), ppp),
             3.5,
-            status_color(status),
+            status_color(connection),
         );
     }
     pointer(response)

@@ -5,5 +5,7 @@ pub mod input;
 mod manager;
 mod scale;
 mod state;
+#[cfg(test)]
+pub mod test_device;
 
 pub use manager::{StreamChannels, StreamManagerHandle};

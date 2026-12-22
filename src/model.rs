@@ -45,6 +45,72 @@ pub enum ConnectionStatus {
     Reconnecting,
 }
 
+/// Why a camera is not showing video, for the user to know what to fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamFailure {
+    /// The camera asked for a login, or refused the one sent.
+    Login,
+    /// Nothing answered at the address: camera off, or a wrong IP or port.
+    Unreachable,
+    /// The camera answered, but does not have this stream path.
+    PathNotFound,
+    /// The stream has no video, or it is in a format the app does not play.
+    UnsupportedVideo,
+    /// Anything else, such as a connection that dropped.
+    Interrupted,
+}
+
+impl StreamFailure {
+    /// Short text shown to the user.
+    pub fn label(self) -> &'static str {
+        match self {
+            StreamFailure::Login => "Login refused",
+            StreamFailure::Unreachable => "Camera not answering",
+            StreamFailure::PathNotFound => "Stream path not found",
+            StreamFailure::UnsupportedVideo => "Video not supported",
+            StreamFailure::Interrupted => "Reconnecting…",
+        }
+    }
+
+    /// Trying again does not help until the user changes something.
+    pub fn needs_user(self) -> bool {
+        matches!(
+            self,
+            StreamFailure::Login | StreamFailure::PathNotFound | StreamFailure::UnsupportedVideo
+        )
+    }
+}
+
+/// Connection of a camera, as shown to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connection {
+    pub status: ConnectionStatus,
+    /// Why the last attempt failed, if it did.
+    pub failure: Option<StreamFailure>,
+    /// The camera already showed video.
+    pub has_video: bool,
+}
+
+impl Connection {
+    /// The first connection is still in progress. The status says disconnected
+    /// until the camera answers or fails.
+    pub fn is_connecting(self) -> bool {
+        self.status == ConnectionStatus::Disconnected && !self.has_video
+    }
+
+    /// Short text for the status and, while reconnecting, what is wrong.
+    pub fn label(self) -> &'static str {
+        match self.status {
+            ConnectionStatus::Connected => "Connected",
+            ConnectionStatus::Reconnecting => {
+                self.failure.unwrap_or(StreamFailure::Interrupted).label()
+            }
+            ConnectionStatus::Disconnected if self.is_connecting() => "Connecting…",
+            ConnectionStatus::Disconnected => "Disconnected",
+        }
+    }
+}
+
 /// Decoded video frame, already at display size and in egui's image format
 /// (RGBA, alpha 255). The pixel converter writes straight into this image's
 /// buffer, which becomes a texture without any copy or conversion on the UI

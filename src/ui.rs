@@ -24,7 +24,7 @@ use crate::dialogs::{CameraForm, Dialog, DialogAction, DialogEnv, LoginForm, Sca
 use crate::grid;
 use crate::import;
 use crate::miniplayer::{self, HeaderAction};
-use crate::model::{Camera, CameraFrame, ConnectionStatus, DisplaySize};
+use crate::model::{Camera, CameraFrame, Connection, ConnectionStatus, DisplaySize, StreamFailure};
 use crate::pixel::{self, border_rect, hairline_stroke, snap_pos, snap_rect};
 use crate::probe::Probe;
 use crate::shell::{self, Placement, Shell, Window};
@@ -120,6 +120,8 @@ struct ActiveStream {
     url: String,
     frames: mpsc::Receiver<CameraFrame>,
     status: watch::Receiver<ConnectionStatus>,
+    /// Why the last connection attempt failed, if it did.
+    failure: watch::Receiver<Option<StreamFailure>>,
     /// Size at which the camera is being shown, read by the `StreamTask`.
     display_size: watch::Sender<Option<DisplaySize>>,
     /// Where the `StreamTask` plays this stream's sound: `Some` only while the
@@ -703,6 +705,9 @@ impl SimpleRtspViewerApp {
 
         let (frame_tx, frame_rx) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
         let (status_tx, status_rx) = watch::channel(current_status);
+        // Starts with no reason: what stopped the previous stream (a wrong
+        // login just corrected, for example) may not apply to this one.
+        let (failure_tx, failure_rx) = watch::channel(None);
         let (display_tx, display_rx) = watch::channel(current_display);
         // The new stream of the enlarged camera keeps playing its sound.
         let (audio_tx, audio_rx) = watch::channel(self.current_audio_sink(key));
@@ -712,6 +717,7 @@ impl SimpleRtspViewerApp {
             StreamChannels {
                 frames: frame_tx,
                 status: status_tx,
+                failure: failure_tx,
                 display_size: display_rx,
                 audio: audio_rx,
                 has_audio: has_audio_tx,
@@ -723,6 +729,7 @@ impl SimpleRtspViewerApp {
                 url,
                 frames: frame_rx,
                 status: status_rx,
+                failure: failure_rx,
                 display_size: display_tx,
                 audio: audio_tx,
                 has_audio: has_audio_rx,
@@ -984,11 +991,7 @@ impl SimpleRtspViewerApp {
                         id: &camera.id,
                         name: camera.name.as_deref().unwrap_or(&stored.host),
                         address: stored.address(),
-                        status: self
-                            .statuses
-                            .get(&camera.id)
-                            .copied()
-                            .unwrap_or(ConnectionStatus::Disconnected),
+                        connection: self.connection(&camera.id),
                     }
                 })
                 .collect();
@@ -1475,6 +1478,22 @@ impl SimpleRtspViewerApp {
         );
     }
 
+    /// Connection of camera `id`, as shown to the user.
+    fn connection(&self, id: &str) -> Connection {
+        Connection {
+            status: self
+                .statuses
+                .get(id)
+                .copied()
+                .unwrap_or(ConnectionStatus::Disconnected),
+            failure: self
+                .streams
+                .get(id)
+                .and_then(|stream| *stream.failure.borrow()),
+            has_video: self.textures.contains_key(id),
+        }
+    }
+
     /// Draws camera `index` in `rect` and tells its `StreamTask` the size at
     /// which it is shown. Returns where the overlays were drawn.
     fn paint_camera(
@@ -1486,17 +1505,11 @@ impl SimpleRtspViewerApp {
     ) -> Overlays {
         let camera = &self.cameras[index];
         let key = &camera.id;
-        let status = self
-            .statuses
-            .get(key)
-            .copied()
-            .unwrap_or(ConnectionStatus::Disconnected);
-
         let overlays = self.paint_tile(
             ui,
             rect,
             self.textures.get(key),
-            status,
+            self.connection(key),
             camera.name.as_deref(),
             state,
         );
@@ -1514,7 +1527,7 @@ impl SimpleRtspViewerApp {
         ui: &egui::Ui,
         rect: egui::Rect,
         texture: Option<&egui::TextureHandle>,
-        status: ConnectionStatus,
+        connection: Connection,
         name: Option<&str>,
         state: TileState,
     ) -> Overlays {
@@ -1542,6 +1555,9 @@ impl SimpleRtspViewerApp {
         // Status notices: distinct from each other and from normal video, which
         // gets no notice (Requirements 2.5, 2.6). Over a frozen video, the
         // video is darkened so the notice stands out.
+        let Connection {
+            status, failure, ..
+        } = connection;
         let has_video = texture.is_some();
         let dim = |painter: &egui::Painter| {
             painter.rect_filled(rect, TILE_ROUNDING, egui::Color32::from_black_alpha(140));
@@ -1559,14 +1575,15 @@ impl SimpleRtspViewerApp {
                 if has_video {
                     dim(&painter);
                 }
-                paint_status_pill(
-                    ui,
-                    &painter,
-                    rect,
-                    "Reconnecting…",
-                    Some(theme::CAUTION),
-                    true,
-                )
+                // A spinner while waiting may be enough; a still, red dot when
+                // the user has to fix something.
+                let failure = failure.unwrap_or(StreamFailure::Interrupted);
+                let (color, spinner) = if failure.needs_user() {
+                    (theme::CRITICAL, false)
+                } else {
+                    (theme::CAUTION, true)
+                };
+                paint_status_pill(ui, &painter, rect, failure.label(), Some(color), spinner)
             }
             grid::IndicatorKind::Disconnected if has_video => {
                 dim(&painter);
@@ -2297,12 +2314,7 @@ impl SimpleRtspViewerApp {
                     .name
                     .clone()
                     .unwrap_or_else(|| self.camera_label(&camera.id));
-                let status = self
-                    .statuses
-                    .get(&camera.id)
-                    .copied()
-                    .unwrap_or(ConnectionStatus::Disconnected);
-                (name, status)
+                (name, self.connection(&camera.id))
             });
             let skin = widgets::Skin {
                 palette: &self.look.palette,
@@ -2314,7 +2326,7 @@ impl SimpleRtspViewerApp {
                 header,
                 label
                     .as_ref()
-                    .map(|(name, status)| (name.as_str(), *status)),
+                    .map(|(name, connection)| (name.as_str(), *connection)),
                 &self.probe,
             );
 
@@ -2337,16 +2349,11 @@ impl SimpleRtspViewerApp {
             }
             // The name is already in the strip: the tile shows only the status.
             let camera = &self.cameras[index];
-            let status = self
-                .statuses
-                .get(&camera.id)
-                .copied()
-                .unwrap_or(ConnectionStatus::Disconnected);
             self.paint_tile(
                 ui,
                 video,
                 self.textures.get(&camera.id),
-                status,
+                self.connection(&camera.id),
                 None,
                 TileState {
                     hovered: false,

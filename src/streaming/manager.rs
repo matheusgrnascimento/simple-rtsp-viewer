@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::audio::AudioSink;
-use crate::model::{CameraFrame, ConnectionStatus, DisplaySize};
+use crate::model::{CameraFrame, ConnectionStatus, DisplaySize, StreamFailure};
 
 use super::audio_decode::AudioDecoder;
 use super::scale::output_size;
@@ -76,6 +76,9 @@ pub struct StreamChannels {
     pub frames: mpsc::Sender<CameraFrame>,
     /// Connection status; the `watch` always holds the latest value.
     pub status: watch::Sender<ConnectionStatus>,
+    /// Why the last connection attempt failed; `None` while connected and before
+    /// the first failure.
+    pub failure: watch::Sender<Option<StreamFailure>>,
     /// Maximum size at which the UI shows the video (`None` = source
     /// resolution). Read on every frame, so it follows window resizes.
     pub display_size: watch::Receiver<Option<DisplaySize>>,
@@ -219,6 +222,7 @@ async fn run_manager_loop(mut commands: mpsc::UnboundedReceiver<StreamCommand>) 
 fn run_stream_task(rtsp_url: String, channels: StreamChannels, cancel_token: CancellationToken) {
     let mut status = ConnectionStatus::Disconnected;
     let mut attempt: u32 = 0;
+    let mut last_failure = None;
     // Starts by trying to decode on the GPU; `decode_stream` turns the GPU off
     // for the next attempts of this stream if it fails.
     let mut use_gpu = gpu_decoding_enabled();
@@ -244,9 +248,19 @@ fn run_stream_task(rtsp_url: String, channels: StreamChannels, cancel_token: Can
                 channels.status.send_replace(status);
                 return;
             }
-            StopReason::Failure => {
+            StopReason::Failure(failure) => {
                 status = next_connection_state(status, ConnectionEvent::DecodeFailure);
+                // The reason first: whoever sees the new status finds it there.
+                channels.failure.send_replace(Some(failure));
                 channels.status.send_replace(status);
+                if last_failure != Some(failure) {
+                    tracing::warn!(
+                        rtsp_url = %crate::model::redact_rtsp_credentials(&rtsp_url),
+                        reason = ?failure,
+                        "camera unavailable; trying again until it answers"
+                    );
+                    last_failure = Some(failure);
+                }
 
                 let delay = backoff_delay(attempt, DEFAULT_MAX_BACKOFF_DELAY);
                 attempt = attempt.saturating_add(1);
@@ -338,7 +352,7 @@ enum StopReason {
     /// `cancel_token` was cancelled during decoding.
     Cancelled,
     /// The connection/decoding failed (network, timeout, decoding error, stream EOF).
-    Failure,
+    Failure(StreamFailure),
 }
 
 /// Decides what to do with the video packets the decoder refuses.
@@ -437,8 +451,14 @@ fn decode_stream(
     let mut input_ctx = match super::input::open(rtsp_url, STREAM_TIMEOUT) {
         Ok(ctx) => ctx,
         Err(err) => {
-            tracing::error!(rtsp_url = %safe_url, error = %err, "failed to open the RTSP stream");
-            return StopReason::Failure;
+            // Only the first attempt: a camera that is off for days would fill
+            // the log with the same error.
+            if *attempt == 0 {
+                tracing::error!(rtsp_url = %safe_url, error = %err, "failed to open the RTSP stream");
+            } else {
+                tracing::debug!(rtsp_url = %safe_url, error = %err, "failed to open the RTSP stream");
+            }
+            return StopReason::Failure(super::input::failure_of(err));
         }
     };
 
@@ -447,13 +467,13 @@ fn decode_stream(
             Some(stream) => stream,
             None => {
                 tracing::error!(rtsp_url = %safe_url, "no video stream found");
-                return StopReason::Failure;
+                return StopReason::Failure(StreamFailure::UnsupportedVideo);
             }
         };
         let codec = stream.parameters().id();
         if !super::input::is_allowed_video(codec) {
             tracing::error!(rtsp_url = %safe_url, codec = ?codec, "video codec not supported");
-            return StopReason::Failure;
+            return StopReason::Failure(StreamFailure::UnsupportedVideo);
         }
         stream.index()
     };
@@ -469,7 +489,7 @@ fn decode_stream(
             Ok(ctx) => ctx,
             Err(err) => {
                 tracing::error!(rtsp_url = %safe_url, error = %err, "failed to create the decoding context");
-                return StopReason::Failure;
+                return StopReason::Failure(StreamFailure::UnsupportedVideo);
             }
         };
         if *use_gpu {
@@ -485,7 +505,7 @@ fn decode_stream(
             Ok(decoder) => decoder,
             Err(err) => {
                 tracing::error!(rtsp_url = %safe_url, error = %err, "failed to open the video decoder");
-                return StopReason::Failure;
+                return StopReason::Failure(StreamFailure::UnsupportedVideo);
             }
         }
     };
@@ -535,7 +555,7 @@ fn decode_stream(
                 // The server ended the stream or the connection: treated as a
                 // failure to trigger automatic reconnection (Requirement 6.1).
                 tracing::warn!(rtsp_url = %safe_url, "RTSP stream ended (EOF)");
-                return StopReason::Failure;
+                return StopReason::Failure(StreamFailure::Interrupted);
             }
             Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
                 // No packet available right now, without a connection failure:
@@ -546,7 +566,7 @@ fn decode_stream(
             }
             Err(err) => {
                 tracing::error!(rtsp_url = %safe_url, error = %err, "failed to read a packet from the RTSP stream");
-                return StopReason::Failure;
+                return StopReason::Failure(StreamFailure::Interrupted);
             }
         }
 
@@ -577,7 +597,7 @@ fn decode_stream(
                     *use_gpu = false;
                 }
                 tracing::error!(rtsp_url = %safe_url, error = %err, "failed to send a packet to the decoder");
-                return StopReason::Failure;
+                return StopReason::Failure(StreamFailure::Interrupted);
             }
         }
 
@@ -601,6 +621,7 @@ fn decode_stream(
             if *status != ConnectionStatus::Connected {
                 *status = next_connection_state(*status, ConnectionEvent::FirstFrameDecoded);
                 *attempt = 0;
+                channels.failure.send_replace(None);
                 channels.status.send_replace(*status);
             }
 
@@ -615,7 +636,7 @@ fn decode_stream(
                 if !download_hardware_frame(&decoded, &mut downloaded) {
                     tracing::warn!(rtsp_url = %safe_url, "failed to copy the frame from the GPU; the next attempts will use the CPU");
                     *use_gpu = false;
-                    return StopReason::Failure;
+                    return StopReason::Failure(StreamFailure::Interrupted);
                 }
                 &downloaded
             } else {
@@ -664,7 +685,7 @@ fn decode_stream(
                     }
                     Err(err) => {
                         tracing::error!(rtsp_url = %safe_url, error = %err, "failed to create the pixel converter");
-                        return StopReason::Failure;
+                        return StopReason::Failure(StreamFailure::Interrupted);
                     }
                 }
             }
@@ -672,7 +693,7 @@ fn decode_stream(
 
             let Some(image) = scale_into_image(scaler_ctx, source, out_width, out_height) else {
                 tracing::error!(rtsp_url = %safe_url, "failed to convert the frame to RGBA8");
-                return StopReason::Failure;
+                return StopReason::Failure(StreamFailure::Interrupted);
             };
 
             // Drop policy for the oldest frame: see the note in this function's docs.
@@ -686,7 +707,7 @@ fn decode_stream(
             if gpu_attached && packets_without_frame > GPU_FIRST_FRAME_PACKET_LIMIT {
                 tracing::warn!(rtsp_url = %safe_url, "the GPU produced no frames; the next attempts will use the CPU");
                 *use_gpu = false;
-                return StopReason::Failure;
+                return StopReason::Failure(StreamFailure::Interrupted);
             }
         }
     }
@@ -838,9 +859,11 @@ mod tests {
         // keeps returning `None`.
         let (_audio_tx, audio_rx) = watch::channel(None);
         let (has_audio_tx, _has_audio_rx) = watch::channel(false);
+        let (failure_tx, _failure_rx) = watch::channel(None);
         let channels = StreamChannels {
             frames,
             status: status_tx,
+            failure: failure_tx,
             display_size: display_rx,
             audio: audio_rx,
             has_audio: has_audio_tx,
@@ -909,6 +932,39 @@ mod tests {
         for err in [ffmpeg_next::Error::External, ffmpeg_next::Error::Unknown] {
             assert!(!DamagedPackets::default().skip(err), "{err}");
         }
+    }
+
+    /// The reason a stream to `url` publishes with its first failure.
+    fn first_failure(url: String) -> Option<StreamFailure> {
+        ffmpeg_next::init().expect("FFmpeg initializes");
+        let runtime = test_runtime();
+        let failure = runtime.block_on(async {
+            let handle = StreamManagerHandle::new();
+            let (frame_tx, _frame_rx) = mpsc::channel(1);
+            let (mut channels, mut status_rx, _display_tx) = test_channels(frame_tx);
+            let (failure_tx, failure_rx) = watch::channel(None);
+            channels.failure = failure_tx;
+            handle.add_stream(url, channels);
+            wait_first_status(&mut status_rx).await;
+            let failure = *failure_rx.borrow();
+            handle.shutdown().await;
+            failure
+        });
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        failure
+    }
+
+    #[test]
+    fn the_reason_of_a_failure_reaches_the_ui() {
+        let (port, _requests) = crate::streaming::test_device::basic_auth();
+        assert_eq!(
+            first_failure(format!("rtsp://admin:wrong@127.0.0.1:{port}/stream1")),
+            Some(StreamFailure::Login)
+        );
+        assert_eq!(
+            first_failure(UNREACHABLE_RTSP_URL.to_string()),
+            Some(StreamFailure::Unreachable)
+        );
     }
 
     #[test]

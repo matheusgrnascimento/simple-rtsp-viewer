@@ -84,6 +84,7 @@ fn give_audio(
     let (has_audio_tx, has_audio_rx) = watch::channel(true);
     let (frame_tx, frame_rx) = mpsc::channel(1);
     let (_status_tx, status_rx) = watch::channel(ConnectionStatus::Connected);
+    let (_failure_tx, failure_rx) = watch::channel(None);
     let (display_tx, _display_rx) = watch::channel(None);
     let (audio_tx, _audio_rx) = watch::channel(None);
     app.streams.insert(
@@ -92,6 +93,7 @@ fn give_audio(
             url: "rtsp://127.0.0.1:1/x".to_owned(),
             frames: frame_rx,
             status: status_rx,
+            failure: failure_rx,
             display_size: display_tx,
             audio: audio_tx,
             has_audio: has_audio_rx,
@@ -395,6 +397,31 @@ fn enlarged_camera_with_every_control_shown_has_no_overlaps() {
             senders.borrow_mut().push(give_audio(app, "camera-1"));
             app.statuses
                 .insert("camera-1".to_owned(), ConnectionStatus::Disconnected);
+        });
+    }
+}
+
+#[test]
+fn every_failure_reason_fits_in_the_tiles() {
+    use StreamFailure::*;
+    for failure in [
+        Login,
+        Unreachable,
+        PathNotFound,
+        UnsupportedVideo,
+        Interrupted,
+    ] {
+        let senders = std::cell::RefCell::new(Vec::new());
+        check_everywhere("failure reason", 13, 3, false, |app| {
+            for index in 0..13 {
+                let id = format!("camera-{index}");
+                senders.borrow_mut().push(give_audio(app, &id));
+                let (_failure_tx, failure_rx) = watch::channel(Some(failure));
+                let stream = app.streams.get_mut(&id).expect("stream just added");
+                stream.failure = failure_rx;
+                let (_status_tx, status_rx) = watch::channel(ConnectionStatus::Reconnecting);
+                stream.status = status_rx;
+            }
         });
     }
 }

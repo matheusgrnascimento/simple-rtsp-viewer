@@ -12,7 +12,7 @@
 
 use egui::{vec2, Align, Color32, Frame, Layout, Margin, ScrollArea, Sense, SidePanel};
 
-use crate::model::ConnectionStatus;
+use crate::model::Connection;
 use crate::pixel::{hairline, hairline_stroke, snap_rect};
 use crate::probe::Probe;
 use crate::theme::{self, Palette};
@@ -36,7 +36,7 @@ pub struct CameraEntry<'a> {
     pub name: &'a str,
     /// Host (and port when not the default), shown under the name.
     pub address: String,
-    pub status: ConnectionStatus,
+    pub connection: Connection,
 }
 
 /// Sound controls of the enlarged camera.
@@ -276,7 +276,7 @@ fn expanded(
                 let row = widgets::camera_row(
                     ui,
                     skin,
-                    camera.status,
+                    camera.connection,
                     camera.name,
                     &camera.address,
                     selected,
@@ -498,12 +498,12 @@ fn rail(
 
             for (index, camera) in input.cameras.iter().enumerate() {
                 let selected = input.enlarged == Some(camera.id);
-                let chip = widgets::camera_chip(ui, skin, camera.status, index + 1, selected)
+                let chip = widgets::camera_chip(ui, skin, camera.connection, index + 1, selected)
                     .on_hover_text(format!(
                         "{}\n{} · {}",
                         camera.name,
                         camera.address,
-                        widgets::status_word(camera.status)
+                        camera.connection.label()
                     ));
                 probe!(probe, format!("sidebar:camera:{}", camera.id), chip.rect);
                 camera_menu(&chip, camera.id, input.miniplayer, actions);

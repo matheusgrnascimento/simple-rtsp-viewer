@@ -6,7 +6,7 @@
 
 use egui::{pos2, vec2, FontId, Rect, Sense, Ui};
 
-use crate::model::ConnectionStatus;
+use crate::model::Connection;
 use crate::pixel::{snap_pos, snap_rect};
 use crate::probe::Probe;
 use crate::theme;
@@ -32,7 +32,7 @@ pub fn header(
     ui: &mut Ui,
     skin: &Skin<'_>,
     rect: Rect,
-    camera: Option<(&str, ConnectionStatus)>,
+    camera: Option<(&str, Connection)>,
     probe: &Probe,
 ) -> Vec<HeaderAction> {
     let ppp = ui.ctx().pixels_per_point();
@@ -86,15 +86,15 @@ pub fn header(
 
     // Status dot and name, left of the buttons.
     let palette = skin.palette;
-    let (name, status) = match camera {
-        Some((name, status)) => (name, Some(status)),
+    let (name, connection) = match camera {
+        Some((name, connection)) => (name, Some(connection)),
         None => ("No cameras", None),
     };
     let mut text_left = rect.left() + 12.0;
-    if let Some(status) = status {
+    if let Some(connection) = connection {
         let dot = snap_pos(pos2(rect.left() + 16.0, rect.center().y), ppp);
         ui.painter()
-            .circle_filled(dot, 4.0, widgets::status_color(status));
+            .circle_filled(dot, 4.0, widgets::status_color(connection));
         text_left = rect.left() + 28.0;
     }
     let max_width = (open_rect.left() - 8.0 - text_left).max(0.0);

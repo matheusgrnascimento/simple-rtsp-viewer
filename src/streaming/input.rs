@@ -10,6 +10,8 @@
 
 use ffmpeg_next::codec::Id;
 
+use crate::model::StreamFailure;
+
 /// Network protocols FFmpeg may open: RTSP, interleaved over its own TCP
 /// connection (`rtsp_transport` is forced to `tcp`).
 const PROTOCOLS: &str = "rtsp,tcp";
@@ -63,6 +65,19 @@ pub fn open(
     options.set("format_whitelist", FORMATS);
     options.set("codec_whitelist", &decoder_names());
     ffmpeg_next::format::input_with_dictionary(url, options)
+}
+
+/// What an error returned by `open` means to the user.
+pub fn failure_of(err: ffmpeg_next::Error) -> StreamFailure {
+    match err {
+        ffmpeg_next::Error::HttpUnauthorized | ffmpeg_next::Error::HttpForbidden => {
+            StreamFailure::Login
+        }
+        ffmpeg_next::Error::HttpNotFound => StreamFailure::PathNotFound,
+        // An operating system error: the connection was refused or timed out.
+        ffmpeg_next::Error::Other { .. } => StreamFailure::Unreachable,
+        _ => StreamFailure::Interrupted,
+    }
 }
 
 #[cfg(test)]
