@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::grid::VIDEO_ASPECT;
 use crate::model::Camera;
 
 /// What the window shows.
@@ -53,17 +54,20 @@ pub fn priority_camera<'a>(cameras: &'a [Camera], chosen: Option<&str>) -> Optio
         .or_else(|| cameras.first())
 }
 
-/// Size of the miniplayer's video, in points (16:9).
-pub const MINI_VIDEO_SIZE: [f32; 2] = [384.0, 216.0];
+/// Width of the miniplayer until the user resizes it, in points.
+pub const MINI_WIDTH: f32 = 384.0;
+/// Smallest width of the miniplayer, in points: its context menu still fits.
+pub const MINI_MIN_WIDTH: f32 = 256.0;
 /// Height of the miniplayer's title strip, above the video, in points.
 pub const MINI_HEADER_HEIGHT: f32 = 36.0;
 /// Space between the miniplayer and the edges of the screen's work area (the
 /// part not covered by the taskbar), in points.
 pub const MINI_SCREEN_MARGIN: f32 = 12.0;
 
-/// Size of the whole miniplayer window, in points.
-pub fn mini_window_size() -> [f32; 2] {
-    [MINI_VIDEO_SIZE[0], MINI_VIDEO_SIZE[1] + MINI_HEADER_HEIGHT]
+/// Size of the whole miniplayer window for a `width`, in points: the title strip
+/// and a video with the proportions of the grid's.
+pub fn mini_window_size(width: f32) -> [f32; 2] {
+    [width, width / VIDEO_ASPECT + MINI_HEADER_HEIGHT]
 }
 
 /// Rectangle in physical pixels, as Windows uses for window positions.
@@ -104,12 +108,20 @@ impl SavedWindow {
 
 /// Where the miniplayer goes: the bottom-right corner of the work area of the
 /// screen (next to the notification area), at the screen's `scale` (1.0 at
-/// 96 DPI). Kept inside the work area even on very small screens.
-pub fn mini_window_rect(work_area: PixelRect, scale: f32) -> PixelRect {
-    let [width, height] = mini_window_size();
+/// 96 DPI) and with the `width` the user gave it, in points. Kept inside the
+/// work area even on very small screens.
+pub fn mini_window_rect(work_area: PixelRect, scale: f32, width: Option<u32>) -> PixelRect {
     let px = |points: f32| (points * scale).round() as i32;
     let area_width = (work_area.right - work_area.left).max(0);
     let area_height = (work_area.bottom - work_area.top).max(0);
+    // Resized on a larger screen: smaller here, with the same proportions.
+    let video_height = area_height as f32 / scale - MINI_HEADER_HEIGHT;
+    let width = width
+        .map_or(MINI_WIDTH, |width| width as f32)
+        .min((area_width as f32 / scale).floor())
+        .min((video_height * VIDEO_ASPECT).floor())
+        .max(MINI_MIN_WIDTH);
+    let [width, height] = mini_window_size(width);
     let width = px(width).min(area_width);
     let height = px(height).min(area_height);
     let margin = px(MINI_SCREEN_MARGIN);
@@ -124,10 +136,15 @@ pub fn mini_window_rect(work_area: PixelRect, scale: f32) -> PixelRect {
 }
 
 /// Where the miniplayer goes when the user left it at `last`: the same place,
-/// at the size for the `scale` of the screen it is on, moved inside that
+/// with its `width` at the `scale` of the screen it is on, moved inside that
 /// screen's `work_area` if it would not fit in it.
-pub fn mini_window_rect_at(last: PixelRect, work_area: PixelRect, scale: f32) -> PixelRect {
-    let corner = mini_window_rect(work_area, scale);
+pub fn mini_window_rect_at(
+    last: PixelRect,
+    work_area: PixelRect,
+    scale: f32,
+    width: Option<u32>,
+) -> PixelRect {
+    let corner = mini_window_rect(work_area, scale, width);
     let (width, height) = (corner.right - corner.left, corner.bottom - corner.top);
     // Never `clamp`: it panics when the area is smaller than the window.
     let left = last
@@ -260,7 +277,7 @@ mod tests {
             right: 1920,
             bottom: 1032,
         };
-        let rect = mini_window_rect(work, 1.5);
+        let rect = mini_window_rect(work, 1.5, None);
         assert_eq!(rect.right, 1920 - 18);
         assert_eq!(rect.bottom, 1032 - 18);
         assert_eq!(rect.right - rect.left, 576);
@@ -276,7 +293,7 @@ mod tests {
             right: 0,
             bottom: 300,
         };
-        let rect = mini_window_rect(work, 1.0);
+        let rect = mini_window_rect(work, 1.0, None);
         assert!(rect.left >= work.left && rect.top >= work.top);
         assert!(rect.right <= work.right && rect.bottom <= work.bottom);
     }
@@ -296,20 +313,45 @@ mod tests {
             bottom: top + 252,
         };
         assert_eq!(
-            mini_window_rect_at(left_at(40, 60), work, 1.0),
+            mini_window_rect_at(left_at(40, 60), work, 1.0, None),
             left_at(40, 60)
         );
         // The same place on a screen that now has another scale.
-        let scaled = mini_window_rect_at(left_at(40, 60), work, 1.5);
+        let scaled = mini_window_rect_at(left_at(40, 60), work, 1.5, None);
         assert_eq!((scaled.left, scaled.top), (40, 60));
         assert_eq!(scaled.right - scaled.left, 576);
         // Half out of the screen: moved back in.
-        let inside = mini_window_rect_at(left_at(1800, 1000), work, 1.0);
+        let inside = mini_window_rect_at(left_at(1800, 1000), work, 1.0, None);
         assert_eq!((inside.right, inside.bottom), (1920, 1032));
         assert_eq!(
-            mini_window_rect_at(left_at(-300, -200), work, 1.0),
+            mini_window_rect_at(left_at(-300, -200), work, 1.0, None),
             left_at(0, 0)
         );
+    }
+
+    #[test]
+    fn the_miniplayer_opens_with_the_size_it_was_given() {
+        let work = |right, bottom| PixelRect {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        };
+        let size = |work, scale, width| {
+            let rect = mini_window_rect(work, scale, Some(width));
+            (rect.right - rect.left, rect.bottom - rect.top)
+        };
+        let large = work(1920, 1032);
+        assert_eq!(size(large, 1.0, 800), (800, 450 + 36));
+        assert_eq!(size(large, 1.5, 800), (1200, 675 + 54));
+        // Too large for this screen: as tall as it, with the same proportions.
+        let (width, height) = size(work(1366, 720), 1.0, 1700);
+        assert_eq!(width, 1216);
+        assert_eq!(height, 720);
+        // A damaged file.
+        assert_eq!(size(large, 1.0, 0), (256, 180));
+        let (width, height) = size(large, 1.0, u32::MAX);
+        assert!(width <= 1920 && height <= 1032);
     }
 
     proptest::proptest! {
@@ -321,6 +363,7 @@ mod tests {
             right in proptest::num::i32::ANY, bottom in proptest::num::i32::ANY,
             area_left in -5000i32..5000, area_top in -5000i32..5000,
             width in 100i32..8000, height in 100i32..5000, scale in 1.0f32..4.0,
+            given in proptest::option::of(proptest::num::u32::ANY),
         ) {
             let last = PixelRect { left, top, right, bottom };
             let work = PixelRect {
@@ -329,7 +372,7 @@ mod tests {
                 right: area_left + width,
                 bottom: area_top + height,
             };
-            let rect = mini_window_rect_at(last, work, scale);
+            let rect = mini_window_rect_at(last, work, scale, given);
             proptest::prop_assert!(rect.left >= work.left && rect.right <= work.right);
             proptest::prop_assert!(rect.top >= work.top && rect.bottom <= work.bottom);
             proptest::prop_assert!(rect.left < rect.right && rect.top < rect.bottom);

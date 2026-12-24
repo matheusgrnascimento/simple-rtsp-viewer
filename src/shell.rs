@@ -32,6 +32,7 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
         Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
             NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
@@ -44,9 +45,10 @@ use windows_sys::Win32::{
             LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
             SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
             TranslateMessage, ASFW_ANY, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
-            SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-            SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
-            WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WNDCLASSW, WS_OVERLAPPED,
+            SM_CXSMICON, SM_CYSMICON, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+            SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+            WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WNDCLASSW,
+            WS_OVERLAPPED,
         },
     },
 };
@@ -404,18 +406,43 @@ impl Window {
     }
 }
 
+/// Where the mouse pointer is on the screen, in physical pixels.
+pub fn pointer() -> Option<[i32; 2]> {
+    #[cfg(windows)]
+    {
+        let mut point = POINT { x: 0, y: 0 };
+        // SAFETY: a plain query writing into a live local.
+        let ok = unsafe { GetCursorPos(&mut point) } != 0;
+        ok.then_some([point.x, point.y])
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// The main mouse button (the right one, when the user swapped them) is pressed
+/// at this moment.
+pub fn main_button_down() -> bool {
+    #[cfg(windows)]
+    // SAFETY: plain queries.
+    unsafe {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let button = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+        // The sign bit: pressed now.
+        GetAsyncKeyState(button.into()) < 0
+    }
+    #[cfg(not(windows))]
+    true
+}
+
 /// Work area (the screen minus the taskbar) and scale (1.0 at 96 DPI) of the
 /// screen the mouse pointer is on: the one where the user clicked the
 /// notification area icon.
 pub fn work_area_under_pointer() -> Option<(PixelRect, f32)> {
     #[cfg(windows)]
     {
-        let mut point = POINT { x: 0, y: 0 };
-        // SAFETY: plain queries writing into a live local.
-        let monitor = unsafe {
-            GetCursorPos(&mut point);
-            MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
-        };
+        let [x, y] = pointer().unwrap_or_default();
+        // SAFETY: a plain query.
+        let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
         work_area(monitor)
     }
     #[cfg(not(windows))]

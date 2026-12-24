@@ -100,6 +100,10 @@ pub struct Preferences {
     pub window: Option<SavedWindow>,
     /// Where the user left the miniplayer; unset while they never moved it.
     pub miniplayer: Option<PixelRect>,
+    /// Width the user gave the miniplayer, in points, so it is right on a screen
+    /// of any scale (the height follows from it); unset while they never
+    /// resized it.
+    pub miniplayer_width: Option<u32>,
 }
 
 impl Default for Preferences {
@@ -110,6 +114,7 @@ impl Default for Preferences {
             sidebar_collapsed: false,
             window: None,
             miniplayer: None,
+            miniplayer_width: None,
         }
     }
 }
@@ -471,6 +476,7 @@ mod tests {
                     right: 394,
                     bottom: -248,
                 }),
+                miniplayer_width: Some(640),
             },
             ..StoreData::default()
         };

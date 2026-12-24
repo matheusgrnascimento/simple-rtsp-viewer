@@ -1,15 +1,16 @@
 //! The miniplayer's title strip: the priority camera's status and name, and the
 //! buttons to open the full app and to close the miniplayer. The window has no
-//! Windows title bar in this mode, so the strip also moves it when dragged. Also
-//! the context menu of the whole miniplayer.
+//! Windows title bar or frame in this mode, so dragging it moves it, or resizes
+//! it by the border. Also the context menu of the whole miniplayer.
 //!
 //! The video below the strip is painted by the app, like a grid tile.
 
-use egui::{pos2, vec2, FontId, PointerButton, Rect, Response, ScrollArea, Sense, Ui};
+use egui::{pos2, vec2, FontId, PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Ui};
 
 use crate::model::Connection;
 use crate::pixel::{snap_pos, snap_rect};
 use crate::probe::Probe;
+use crate::resize::Grip;
 use crate::theme;
 use crate::widgets::{self, Skin};
 
@@ -36,6 +37,56 @@ pub enum MenuAction {
     OpenApp,
     /// Close the app for real.
     Quit,
+}
+
+/// A drag of the miniplayer's border, in this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BorderDrag {
+    /// Starts by this edge or corner, pressed at this point of the window.
+    Start(Grip, Pos2),
+    /// Goes on.
+    Continue,
+}
+
+/// What dragging `surface` (the strip or the video) does to the miniplayer, which
+/// fills `window`: near the border it is returned, to resize it; anywhere else
+/// it moves it. The buttons keep their clicks, also in a corner.
+pub fn drag(window: Rect, surface: &Response) -> Option<BorderDrag> {
+    let ctx = &surface.ctx;
+    if surface.hovered() && !surface.dragged() {
+        if let Some(grip) = surface.hover_pos().and_then(|pos| Grip::at(window, pos)) {
+            ctx.set_cursor_icon(grip.cursor());
+        }
+    }
+    if surface.drag_started_by(PointerButton::Primary) {
+        let pressed = ctx.input(|input| input.pointer.press_origin());
+        let start = pressed.and_then(|pos| Some((Grip::at(window, pos)?, pos)));
+        if let Some((grip, pos)) = start {
+            return Some(BorderDrag::Start(grip, pos));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        return None;
+    }
+    surface
+        .dragged_by(PointerButton::Primary)
+        .then_some(BorderDrag::Continue)
+}
+
+/// Tells egui, in the input of its next frame, that the main button was released
+/// at the end of a drag of the border. egui is not told when that happens with
+/// the pointer out of the window, which is where a window that shrinks leaves
+/// it: the border would stay stuck to the pointer.
+pub fn release_button(ctx: &egui::Context, input: &mut egui::RawInput) {
+    let pointer = ctx.input(|input| input.pointer.latest_pos());
+    input.events.push(egui::Event::PointerButton {
+        pos: pointer.unwrap_or_default(),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: input.modifiers,
+    });
+    if pointer.is_none() {
+        input.events.push(egui::Event::PointerGone);
+    }
 }
 
 /// Height the menu needs besides the list of cameras, in points.
@@ -87,8 +138,8 @@ pub fn menu(
 }
 
 /// Draws the strip in `rect`. Returns what the user did and the strip itself,
-/// for its context menu. `camera` is the priority camera's name and status,
-/// `None` when there is no camera.
+/// for its context menu and to be dragged. `camera` is the priority camera's
+/// name and status, `None` when there is no camera.
 pub fn header(
     ui: &mut Ui,
     skin: &Skin<'_>,
@@ -101,16 +152,11 @@ pub fn header(
     probe!(probe, "mini:header", rect);
     let mut actions = Vec::new();
 
-    // Dragging the strip (anywhere but the buttons, which take the clicks)
-    // moves the window.
     let strip = ui.interact(
         rect,
         ui.id().with("mini_header_drag"),
         Sense::click_and_drag(),
     );
-    if strip.drag_started_by(PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-    }
 
     let button_top = rect.center().y - BUTTON_SIZE / 2.0;
     let close_rect = Rect::from_min_size(

@@ -25,10 +25,11 @@ use crate::dialogs::{CameraForm, Dialog, DialogAction, DialogEnv, LoginForm, Sca
 use crate::grid;
 use crate::import;
 use crate::keys;
-use crate::miniplayer::{self, HeaderAction, MenuAction};
+use crate::miniplayer::{self, BorderDrag, HeaderAction, MenuAction};
 use crate::model::{Camera, CameraFrame, Connection, ConnectionStatus, DisplaySize, StreamFailure};
 use crate::pixel::{self, border_rect, hairline_stroke, snap_pos, snap_rect};
 use crate::probe::Probe;
+use crate::resize::Resize;
 use crate::shell::{self, Placement, Shell, Window};
 use crate::sidebar::{self, AudioControls, CameraEntry, SidebarAction, SidebarInput, Viewing};
 use crate::startup;
@@ -98,8 +99,6 @@ const FRAME_CHANNEL_CAPACITY: usize = 1;
 /// tests cover (the sidebar alone takes 296 points, and the video needs room
 /// next to it).
 pub const FULL_MIN_SIZE: [f32; 2] = [720.0, 480.0];
-/// Smallest size of the miniplayer window, in points.
-const MINI_MIN_SIZE: [f32; 2] = [200.0, 150.0];
 /// Space around the miniplayer's video, in points.
 const MINI_GAP: f32 = 4.0;
 
@@ -483,6 +482,10 @@ struct WindowState {
     /// Where the miniplayer was put when it opened, to know if the user moved
     /// it since.
     mini_placed: Option<PixelRect>,
+    /// Width the user gave the miniplayer in this run, in points.
+    mini_width: Option<u32>,
+    /// The user is dragging the border of the miniplayer.
+    resizing: Option<Resize>,
     /// Only the video, on the whole screen, without the sidebar or the title
     /// bar.
     full_screen: bool,
@@ -505,6 +508,8 @@ impl WindowState {
             full_placement: None,
             placed: None,
             mini_placed: None,
+            mini_width: None,
+            resizing: None,
             full_screen: false,
             full_screen_applied: false,
             shell: None,
@@ -2407,6 +2412,13 @@ impl eframe::App for SimpleRtspViewerApp {
         let received_update = self.ui(ctx);
         self.schedule_repaint(ctx, received_update);
     }
+
+    /// Called before each frame, with the input it will get.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.window.resizing.is_some() && !shell::main_button_down() {
+            miniplayer::release_button(ctx, raw_input);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2459,6 +2471,7 @@ impl SimpleRtspViewerApp {
             sidebar_collapsed: self.sidebar_collapsed,
             window: self.window_to_remember().or(saved.window),
             miniplayer: self.miniplayer_to_remember().or(saved.miniplayer),
+            miniplayer_width: self.window.mini_width.or(saved.miniplayer_width),
         };
         if current != *saved {
             self.library.data.preferences = current;
@@ -2589,7 +2602,11 @@ impl SimpleRtspViewerApp {
             } else {
                 egui::WindowLevel::Normal
             }));
-            let [width, height] = if mini { MINI_MIN_SIZE } else { FULL_MIN_SIZE };
+            let [width, height] = if mini {
+                window_mode::mini_window_size(window_mode::MINI_MIN_WIDTH)
+            } else {
+                FULL_MIN_SIZE
+            };
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
                 width, height,
             )));
@@ -2657,15 +2674,52 @@ impl SimpleRtspViewerApp {
     /// screen, or the corner of the screen where the icon was clicked.
     fn miniplayer_rect(&self) -> Option<PixelRect> {
         let left_at = self.library.data.preferences.miniplayer;
+        let width = self.library.data.preferences.miniplayer_width;
         left_at
             .and_then(|last| {
                 let (area, scale) = shell::work_area_at(last)?;
-                Some(window_mode::mini_window_rect_at(last, area, scale))
+                Some(window_mode::mini_window_rect_at(last, area, scale, width))
             })
             .or_else(|| {
                 let (area, scale) = shell::work_area_under_pointer()?;
-                Some(window_mode::mini_window_rect(area, scale))
+                Some(window_mode::mini_window_rect(area, scale, width))
             })
+    }
+
+    /// Follows the pointer while the user drags the border of the miniplayer.
+    fn resize_miniplayer(&mut self, ctx: &egui::Context, drag: Option<BorderDrag>) {
+        let window = self.window.handle();
+        match drag {
+            None => self.window.resizing = None,
+            Some(BorderDrag::Continue) => {}
+            Some(BorderDrag::Start(grip, pressed)) => {
+                self.window.resizing = window.and_then(Window::rect).and_then(|start| {
+                    let (work_area, scale) = shell::work_area_at(start)?;
+                    let pressed = pressed.to_vec2() * ctx.pixels_per_point();
+                    Some(Resize {
+                        grip,
+                        start,
+                        from: [
+                            start.left + pressed.x.round() as i32,
+                            start.top + pressed.y.round() as i32,
+                        ],
+                        work_area,
+                        scale,
+                    })
+                });
+            }
+        }
+        let (Some(resize), Some(window)) = (self.window.resizing, window) else {
+            return;
+        };
+        ctx.set_cursor_icon(resize.grip.cursor());
+        if let Some(pointer) = shell::pointer() {
+            let (rect, width) = resize.to(pointer);
+            if window.rect() != Some(rect) {
+                window.set_rect(rect);
+                self.window.mini_width = Some(width);
+            }
+        }
     }
 
     /// Switches the mode, opening and closing streams and sound to match.
@@ -2700,6 +2754,7 @@ impl SimpleRtspViewerApp {
         let panel = egui::Frame::none().fill(self.panel_fill());
         let mut header_actions = Vec::new();
         let mut chosen = None;
+        let mut border_drag = None;
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
             let ppp = ui.ctx().pixels_per_point();
             let area = ui.max_rect();
@@ -2758,16 +2813,16 @@ impl SimpleRtspViewerApp {
                 });
             };
             menu(&strip);
-            if video.width() <= 0.0 || video.height() <= 0.0 {
-                return;
-            }
+            // With the space around the video, to reach the border.
             let response = ui.interact(
-                video,
+                egui::Rect::from_min_max(header.left_bottom(), area.max),
                 ui.id().with("mini_video"),
                 egui::Sense::click_and_drag(),
             );
-            if response.drag_started_by(egui::PointerButton::Primary) {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            border_drag =
+                miniplayer::drag(area, &strip).or_else(|| miniplayer::drag(area, &response));
+            if video.width() <= 0.0 || video.height() <= 0.0 {
+                return;
             }
             if response.double_clicked() {
                 header_actions.push(HeaderAction::OpenApp);
@@ -2794,6 +2849,7 @@ impl SimpleRtspViewerApp {
             self.report_display_size(&camera.id, video.size(), ppp);
             probe!(self.probe, "mini:video", video);
         });
+        self.resize_miniplayer(ctx, border_drag);
 
         match chosen {
             Some(MenuAction::Show(id)) => self.set_miniplayer_camera(id),

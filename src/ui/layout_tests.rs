@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::*;
 use crate::store::{CameraAuth, ScanSettings, StoreData, StoredCamera};
+use crate::window_mode::{mini_window_size, MINI_MIN_WIDTH, MINI_WIDTH};
 
 /// Slack for float noise when comparing rectangles.
 const EPS: f32 = 0.51;
@@ -639,18 +640,19 @@ fn the_checker_catches_missing_tiles_and_rows() {
     check_valid(&valid_frame(), 3);
 }
 
-/// The miniplayer, at its own size and larger, at every scale and theme:
-/// the name and the buttons never overlap, and everything stays in the window.
+/// The miniplayer, at its smallest and usual sizes and larger, at every scale
+/// and theme: the name and the buttons never overlap, and everything stays in
+/// the window.
 #[test]
 fn miniplayer_layout_has_no_overlaps() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _guard = runtime.enter();
-    let [mini_width, mini_height] = crate::window_mode::mini_window_size();
+    let sizes = [MINI_MIN_WIDTH, MINI_WIDTH, 640.0].map(|width| mini_window_size(width).into());
     for count in [0, 1, 13] {
         for name_length in [1, 20] {
             for dark in [false, true] {
                 for &ppp in &SCALES {
-                    for window in [vec2(mini_width, mini_height), vec2(640.0, 400.0)] {
+                    for window in sizes {
                         let mut app = app_with_cameras(count, name_length);
                         app.window.mode = Mode::Mini;
                         let ctx = themed_context(&mut app, dark);
@@ -753,13 +755,145 @@ fn the_more_menu_opens_inside_the_window() {
     runtime.shutdown_timeout(Duration::from_secs(1));
 }
 
+/// Near the border of the miniplayer the pointer shows that a drag resizes it,
+/// and the drag does not move it; anywhere else it does. A click on a button
+/// still works in the part of it that is a corner of the window.
+#[test]
+fn dragging_the_border_of_the_miniplayer_resizes_it() {
+    use egui::CursorIcon;
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _guard = runtime.enter();
+    for width in [MINI_MIN_WIDTH, MINI_WIDTH, 900.0] {
+        let window: Vec2 = mini_window_size(width).into();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), window);
+        let (right, bottom) = (window.x - 3.0, window.y - 3.0);
+        for (pos, cursor) in [
+            (pos2(3.0, 3.0), Some(CursorIcon::ResizeNwSe)),
+            (pos2(right, 3.0), Some(CursorIcon::ResizeNeSw)),
+            (pos2(3.0, bottom), Some(CursorIcon::ResizeNeSw)),
+            (pos2(right, bottom), Some(CursorIcon::ResizeNwSe)),
+            (pos2(3.0, 100.0), Some(CursorIcon::ResizeHorizontal)),
+            (pos2(100.0, bottom), Some(CursorIcon::ResizeVertical)),
+            // The title and the video.
+            (pos2(100.0, 18.0), None),
+            (screen.center(), None),
+        ] {
+            let context = format!("{window:?}, {pos:?}");
+            let mut app = app_with_cameras(2, 1);
+            app.window.mode = Mode::Mini;
+            let ctx = themed_context(&mut app, true);
+            // One frame; returns its pointer and whether it moves the window.
+            let frame = |app: &mut SimpleRtspViewerApp, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    app.ui(ctx);
+                });
+                let moves = output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&egui::ViewportCommand::StartDrag);
+                (output.platform_output.cursor_icon, moves)
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            let (shown, _) = frame(&mut app, vec![]);
+            assert_eq!(shown, cursor.unwrap_or_default(), "{context}");
+
+            frame(&mut app, vec![button(pos, true)]);
+            let away = pos + vec2(30.0, 30.0);
+            let (_, moves) = frame(&mut app, vec![egui::Event::PointerMoved(away)]);
+            assert_eq!(moves, cursor.is_none(), "{context}");
+            frame(&mut app, vec![button(away, false)]);
+            assert!(app.window.pending.is_empty(), "{context}: a drag clicked");
+
+            if pos == pos2(right, 3.0) {
+                frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+                frame(&mut app, vec![button(pos, true)]);
+                frame(&mut app, vec![button(pos, false)]);
+                assert_eq!(app.window.pending.pop_front(), Some(Request::Hide));
+            }
+        }
+    }
+    drop(_guard);
+    runtime.shutdown_timeout(Duration::from_secs(1));
+}
+
+/// A window that shrinks can leave the pointer out of it, and then egui is not
+/// told that the button was released: the drag ends all the same, and the next
+/// one is a new drag.
+#[test]
+fn a_release_out_of_the_miniplayer_ends_the_drag() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _guard = runtime.enter();
+    let window: Vec2 = mini_window_size(MINI_WIDTH).into();
+    let mut app = app_with_cameras(1, 1);
+    app.window.mode = Mode::Mini;
+    let ctx = themed_context(&mut app, true);
+    // One frame; returns whether the window is being dragged by the border, and
+    // whether it moves.
+    let frame = |app: &mut SimpleRtspViewerApp, events: Vec<egui::Event>, lost: bool| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), window)),
+            events,
+            ..Default::default()
+        };
+        if lost {
+            miniplayer::release_button(&ctx, &mut input);
+        }
+        let output = ctx.run(input, |ctx| {
+            app.ui(ctx);
+        });
+        let moves = output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::StartDrag);
+        (ctx.dragged_id().is_some(), moves)
+    };
+    let press = |pos| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let corner = (window - vec2(3.0, 3.0)).to_pos2();
+    let moved = egui::Event::PointerMoved;
+    frame(&mut app, vec![], false);
+    frame(&mut app, vec![moved(corner), press(corner)], false);
+    let dragged = frame(&mut app, vec![moved(corner - vec2(30.0, 0.0))], false);
+    assert_eq!(dragged, (true, false));
+    // The pointer leaves, and nothing says that the button was released.
+    let gone = frame(&mut app, vec![egui::Event::PointerGone], false);
+    assert_eq!(gone, (true, false));
+    assert_eq!(frame(&mut app, vec![], true), (false, false));
+
+    let video = pos2(200.0, 120.0);
+    frame(&mut app, vec![moved(video), press(video)], false);
+    let next = frame(&mut app, vec![moved(video + vec2(30.0, 0.0))], false);
+    assert_eq!(next, (true, true), "the next drag did not move the window");
+    drop(_guard);
+    runtime.shutdown_timeout(Duration::from_secs(1));
+}
+
 /// The miniplayer's context menu opens from the video and from the strip, and
 /// its last items stay inside the small window, whatever the number of cameras.
 #[test]
 fn the_miniplayer_menu_opens_and_closes_the_app() {
+    for width in [MINI_MIN_WIDTH, MINI_WIDTH] {
+        check_miniplayer_menu(mini_window_size(width).into());
+    }
+}
+
+fn check_miniplayer_menu(window: Vec2) {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _guard = runtime.enter();
-    let window: Vec2 = crate::window_mode::mini_window_size().into();
     let screen = Rect::from_min_size(pos2(0.0, 0.0), window);
     let on_video = pos2(20.0, 60.0);
     let on_strip = pos2(60.0, 10.0);
@@ -768,7 +902,7 @@ fn the_miniplayer_menu_opens_and_closes_the_app() {
             ("mini:menu:open", Request::ShowFull),
             ("mini:menu:quit", Request::Quit),
         ] {
-            let context = format!("{count} cameras, {item}");
+            let context = format!("{window:?}, {count} cameras, {item}");
             let mut app = app_with_cameras(count, 1);
             app.window.mode = Mode::Mini;
             let ctx = themed_context(&mut app, true);

@@ -4,6 +4,7 @@
 
 #[macro_use]
 mod probe;
+mod resize;
 
 mod audio;
 mod brands;
