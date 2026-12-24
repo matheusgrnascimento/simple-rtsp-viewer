@@ -90,7 +90,7 @@ Cameras are managed from the sidebar (the button at its top collapses it to icon
 
 When a camera has no video, its tile says why: **Login refused**, **Camera not answering** (off, or a wrong address), **Stream path not found**, **Video not supported** or, when a connection drops, **Reconnecting…**. The app keeps trying by itself, up to every 30 seconds; a refused login is repeated much less often (30 seconds, then up to 10 minutes), because cameras lock the login after a few wrong attempts. Changing the login or using **Refresh** tries again at once.
 
-The list is stored in `%APPDATA%\Simple RTSP Viewer\cameras.json`, without any password, already in grid order. The same file keeps the volume, the mute choice, the sidebar state, the size and position of the window and the position of the miniplayer for the next time the app opens.
+The list is stored in `%APPDATA%\Simple RTSP Viewer\cameras.json`, without any password, already in grid order. The same file keeps the volume, the mute choice, the sidebar state, the size and position of the window and of the miniplayer for the next time the app opens.
 
 ### Brands
 
@@ -157,7 +157,7 @@ Only one copy of the app runs per Windows session. Opening it again (from the St
 Closing the window does not close the app: it keeps running in the background, with its icon in the notification area (next to the clock; it may be in the overflow menu behind the arrow). The first time, a notification says so. In the background no camera is open, so the app uses no network or CPU for video.
 
 - **Click** the icon to open the app again, as it was.
-- **Right-click** the icon to open the **miniplayer**: a small window, always on top, in the bottom-right corner of the screen, with one camera (its substream, without sound). Right-click the icon again to close it. Drag it by its title or its video to move it: it opens there the next time. Its buttons open the full app or close it, and double-clicking the video opens the full app.
+- **Right-click** the icon to open the **miniplayer**: a small window, always on top, in the bottom-right corner of the screen, with one camera (its substream, without sound). Right-click the icon again to close it. Drag it by its title or its video to move it, or by an edge or a corner to resize it: the video keeps its proportions, and it opens there with that size the next time. Its buttons open the full app or close it, and double-clicking the video opens the full app.
 - **Right-click the miniplayer** for its menu: another camera, **Open Simple RTSP Viewer** and **Quit**.
 - The miniplayer shows the camera chosen in its menu, or with **Show in miniplayer** in the context menu of a camera (in the sidebar or in the grid). Without a choice it shows the first camera of the grid. The choice is saved.
 - To close the app for real, use **Quit** in the miniplayer's menu or in the sidebar.
